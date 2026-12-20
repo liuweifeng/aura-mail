@@ -3,9 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -355,6 +359,66 @@ func TestMCPAttachmentSymlinkEscapeBlocked(t *testing.T) {
 	})
 	if content != "" || reason != "path_out_of_scope" {
 		t.Fatalf("符号链接逃逸应被拦截，实际 content=%q reason=%q", content, reason)
+	}
+}
+
+func TestMCPBriefingZeroRemoteAIAndSearchLimit30(t *testing.T) {
+	svc, store := newTestMCPService(t)
+	allowedAcc, _, _, _, _ := seedMCPTestData(t, svc, store)
+
+	// 即使开启 AI 并指向测试 HTTP 服务，MCP 简报也绝不能发起任何远端请求
+	var remoteHits atomic.Int64
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		remoteHits.Add(1)
+		http.Error(w, "unexpected remote call", http.StatusInternalServerError)
+	}))
+	defer mockAI.Close()
+	if _, err := store.SaveAIConfig(AIConfig{
+		Enabled:          true,
+		DecisionEndpoint: mockAI.URL,
+		DecisionModel:    "jev-test",
+		IntranetOnly:     true,
+		FollowUpHours:    24,
+	}); err != nil {
+		t.Fatalf("保存测试 AI 配置失败：%v", err)
+	}
+
+	res := svc.executeMCPTool(context.Background(), "test-agent", "get_today_briefing", nil, time.Now())
+	if isMCPToolErr(res) {
+		t.Fatalf("get_today_briefing 失败：%v", res)
+	}
+	if hits := remoteHits.Load(); hits != 0 {
+		t.Fatalf("MCP get_today_briefing 必须零远端请求，实际发起 %d 次", hits)
+	}
+	txt := extractMCPToolText(t, res)
+	if !strings.Contains(txt, "msg-waiting-sent") {
+		t.Fatalf("超期未判定非汇报已发邮件应出现在 waitingItems：%s", txt)
+	}
+
+	// 写入 35 封匹配邮件，验证 search_messages(limit: 30) 精确返回 30 封
+	now := time.Now().UnixMilli()
+	batch := make([]MessageSummary, 0, 35)
+	for i := 0; i < 35; i++ {
+		batch = append(batch, MessageSummary{
+			ID:          fmt.Sprintf("msg-lim-%d", i),
+			AccountID:   allowedAcc.ID,
+			FolderID:    "fld-allowed-inbox",
+			RemoteID:    fmt.Sprintf("lim-%d", i),
+			Subject:     fmt.Sprintf("批量检索样本-%d", i),
+			SenderName:  "测试",
+			SenderEmail: "t@example.com",
+			ReceivedAt:  now - int64(i*1000),
+			BodyPreview: "LIMIT30TOKEN",
+		})
+	}
+	if err := store.UpsertMessageSummaries(batch); err != nil {
+		t.Fatalf("写入批量样本失败：%v", err)
+	}
+	sArgs, _ := json.Marshal(map[string]any{"query": "LIMIT30TOKEN", "limit": 30})
+	res = svc.executeMCPTool(context.Background(), "test-agent", "search_messages", sArgs, time.Now())
+	txt = extractMCPToolText(t, res)
+	if !strings.Contains(txt, `"count": 30`) {
+		t.Fatalf("limit=30 应精确返回 30 封，实际：%s", txt)
 	}
 }
 

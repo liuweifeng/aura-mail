@@ -15,7 +15,7 @@ var (
 	mcpBearerTokenRe = regexp.MustCompile(`(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]{16,}=*`)
 	// 支持 JSON 引号键名（如 "api_key": "..."）、中英文敏感键与带空格的引号值
 	mcpSecretKVQuotedRe = regexp.MustCompile(`(?i)(password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|private[_-]?key|authorization|密码|口令|密钥)["']?\s*([:=：])\s*("([^"\r\n]{4,})"|'([^'\r\n]{4,})')`)
-	mcpSecretKVBareRe   = regexp.MustCompile(`(?i)(password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|private[_-]?key|authorization|密码|口令|密钥)["']?\s*([:=：])\s*([^\s"',;}\]]{6,})`)
+	mcpSecretKVBareRe   = regexp.MustCompile(`(?i)(password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|private[_-]?key|authorization|密码|口令|密钥)["']?\s*([:=：])\s*([^\s"',;}]{6,})`)
 
 	// 3. 18 位中国大陆身份证号（Go regexp 无 lookaround，借助函数校验前后边界）
 	mcpIDCardCandidateRe = regexp.MustCompile(`[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx]`)
@@ -116,11 +116,12 @@ func passesLuhn(digits string) bool {
 func replaceSecretKV(src string) string {
 	// 先处理带引号的值（兼容 JSON 和含空格口令）
 	out := mcpSecretKVQuotedRe.ReplaceAllStringFunc(src, func(m string) string {
-		if strings.Contains(m, "[已脱敏:") {
-			return m
-		}
 		sub := mcpSecretKVQuotedRe.FindStringSubmatch(m)
 		if len(sub) < 4 {
+			return m
+		}
+		val := strings.TrimSpace(sub[3])
+		if val == `"[已脱敏:密钥]"` || val == `'[已脱敏:密钥]'` {
 			return m
 		}
 		sep := sub[2]
@@ -130,13 +131,13 @@ func replaceSecretKV(src string) string {
 		}
 		return m[:idx+len(sep)] + ` "[已脱敏:密钥]"`
 	})
-	// 再处理无引号的裸值（跳过已被替换的 [已脱敏:*] 占位符）
+	// 再处理无引号的裸值（仅跳过恰为完整占位符的值，避免 [已脱敏:x]RealSecret 绕过）
 	out = mcpSecretKVBareRe.ReplaceAllStringFunc(out, func(m string) string {
-		if strings.Contains(m, "[已脱敏:") {
-			return m
-		}
 		sub := mcpSecretKVBareRe.FindStringSubmatch(m)
 		if len(sub) < 4 {
+			return m
+		}
+		if strings.TrimSpace(sub[3]) == "[已脱敏:密钥]" {
 			return m
 		}
 		sep := sub[2]

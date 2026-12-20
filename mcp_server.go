@@ -88,6 +88,11 @@ func isLoopbackHostHeader(rawHost string) bool {
 		if err != nil || portStr == "" {
 			return false
 		}
+		for i := 0; i < len(portStr); i++ {
+			if portStr[i] < '0' || portStr[i] > '9' {
+				return false
+			}
+		}
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port < 1 || port > 65535 {
 			return false
@@ -340,8 +345,8 @@ func (s *MailService) replaceMCPServerLocked(srv *http.Server, ln net.Listener, 
 func (s *MailService) stopMCPServer() {
 	rt := s.mcpState()
 	rt.opMu.Lock()
+	defer rt.opMu.Unlock()
 	oldSrv, oldLn := s.detachMCPServerLocked()
-	rt.opMu.Unlock()
 	shutdownMCPHTTPServer(oldSrv, oldLn)
 }
 

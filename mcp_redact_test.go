@@ -14,6 +14,7 @@ func TestMCPRedactPIIAndSecrets(t *testing.T) {
 		`{"api_key": "json-secret-value-1234", "password": "my pass word"}`,
 		"password: MySuperSecretValue",
 		"密码：TopSecretCN99",
+		"password: [已脱敏:x]RealSecret123",
 		"-----BEGIN RSA PRIVATE KEY-----\nMIIEFAKEKEYDATA\n-----END RSA PRIVATE KEY-----",
 	}, "\n")
 
@@ -38,6 +39,7 @@ func TestMCPRedactPIIAndSecrets(t *testing.T) {
 		"my pass word",
 		"MySuperSecretValue",
 		"TopSecretCN99",
+		"RealSecret123",
 		"MIIEFAKEKEYDATA",
 	} {
 		if strings.Contains(out, secret) {

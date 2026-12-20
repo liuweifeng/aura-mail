@@ -103,7 +103,7 @@ func TestMCPServerSecurityGuardrailsAndTokenRotation(t *testing.T) {
 	}
 
 	// 1. 非回环 Host 与非法端口 Host 必须 403 拦截
-	for _, badHost := range []string{"evil.example.com", "127.0.0.1:abc", "127.0.0.1:"} {
+	for _, badHost := range []string{"evil.example.com", "127.0.0.1:abc", "127.0.0.1:", "127.0.0.1:+41327"} {
 		resp := postMCPRequest(t, endpoint, badHost, "", "Bearer "+token, initReq)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusForbidden {

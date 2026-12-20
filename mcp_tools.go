@@ -515,7 +515,7 @@ func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStor
 	}
 
 	unreadCount := 0
-	filteredSensitive := 0
+	seenFiltered := make(map[string]struct{})
 	actionItems := make([]map[string]any, 0)
 	waitingItems := make([]map[string]any, 0)
 
@@ -536,7 +536,7 @@ func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStor
 					bodyText, _ = extractCachedPlainBody(store, m)
 				}
 				if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
-					filteredSensitive++
+					seenFiltered[m.ID] = struct{}{}
 					continue
 				}
 				if !m.IsRead {
@@ -545,8 +545,8 @@ func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStor
 			}
 		}
 
-		// 复用 GetTodayBriefing 口径（已排除归档/稍后/已回复，包含超期跟进）
-		brief, err := s.GetTodayBriefing(ctx, acc.ID)
+		// 复用纯本地零网络模式简报口径（已排除归档/稍后/已回复，包含超期跟进且包含暂停账号）
+		brief, err := s.getTodayBriefingInternal(ctx, acc.ID, false, true)
 		if err != nil {
 			continue
 		}
@@ -556,7 +556,7 @@ func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStor
 				bodyText, _ = extractCachedPlainBody(store, m)
 			}
 			if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
-				filteredSensitive++
+				seenFiltered[m.ID] = struct{}{}
 				continue
 			}
 			preview := m.BodyPreview
@@ -593,7 +593,7 @@ func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStor
 				bodyText, _ = extractCachedPlainBody(store, m)
 			}
 			if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
-				filteredSensitive++
+				seenFiltered[m.ID] = struct{}{}
 				continue
 			}
 			recipient := w.Recipient
@@ -618,7 +618,7 @@ func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStor
 		"unreadCount":            unreadCount,
 		"actionCount":            len(actionItems),
 		"waitingCount":           len(waitingItems),
-		"filteredSensitiveCount": filteredSensitive,
+		"filteredSensitiveCount": len(seenFiltered),
 		"actionItems":            actionItems,
 		"waitingItems":           waitingItems,
 	}, nil
