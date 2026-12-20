@@ -1446,7 +1446,7 @@ func TestDecisionEnvKeyAndModelDoNotHijackCustomEndpoint(t *testing.T) {
 		t.Fatalf("仅设 AURA_DECISION_MODEL 不应重置自定义地址：%+v", cfgB)
 	}
 
-	// 情形 C：显式保存的自定义地址恰好等于默认占位地址，也不应被原生 TYPESAFE_API_KEY 覆盖
+	// 情形 C：从非默认地址改回默认占位地址（DecisionProvider=""），或显式保存 local 预设后，均不应被原生 TYPESAFE_API_KEY 覆盖
 	clearDecisionEnv(t)
 	if _, err := svc.SaveAIConfig(SaveAIConfigInput{
 		Enabled:          false,
@@ -1456,17 +1456,24 @@ func TestDecisionEnvKeyAndModelDoNotHijackCustomEndpoint(t *testing.T) {
 		IntranetOnly:     true,
 		FollowUpHours:    48,
 	}); err != nil {
-		t.Fatalf("保存显式默认地址失败：%v", err)
+		t.Fatalf("从自定义地址切回默认占位地址失败：%v", err)
 	}
-	// 先触发一次显式标记：从非默认切回默认占位地址
-	_, _ = svc.SaveAIConfig(SaveAIConfigInput{
+	t.Setenv(envTypesafeAPIKey, "ts-should-not-override")
+	cfgC1, _ := svc.GetAIConfig()
+	if cfgC1.DecisionProvider != "" || cfgC1.DecisionEndpoint != defaultAIDecisionEndpoint || cfgC1.DecisionHasKey {
+		t.Fatalf("曾显式配置决策服务后切回默认占位地址不应被 TYPESAFE_API_KEY 覆盖：%+v", cfgC1)
+	}
+	clearDecisionEnv(t)
+	if _, err := svc.SaveAIConfig(SaveAIConfigInput{
 		Enabled:          false,
 		DecisionProvider: "local",
 		DecisionEndpoint: defaultAIDecisionEndpoint,
 		DecisionModel:    defaultAIDecisionModel,
 		IntranetOnly:     true,
 		FollowUpHours:    48,
-	})
+	}); err != nil {
+		t.Fatalf("显式保存 local 预设失败：%v", err)
+	}
 	t.Setenv(envTypesafeAPIKey, "ts-should-not-override")
 	cfgC, _ := svc.GetAIConfig()
 	if cfgC.DecisionProvider != "local" || cfgC.DecisionEndpoint != defaultAIDecisionEndpoint || cfgC.DecisionHasKey {
@@ -1570,5 +1577,55 @@ func TestDecisionEnvKeyPrecedenceAndHotPathKeychainReads(t *testing.T) {
 	}
 	if backend.counts[keychainAIDecisionKey] != beforeDecision {
 		t.Fatalf("无原生 TYPESAFE_API_KEY 冲突时 currentAIConfig 不应读取钥匙串")
+	}
+
+	// 已保存 typesafe + 钥匙串 Key，通过 AURA_DECISION_PROVIDER=local 切换预设（无 env Key）时不得跨服务携带旧钥匙串 Key
+	t.Setenv(envAuraDecisionProvider, "local")
+	cfg4, k4, _ := svc.resolveDecisionAIConfig(true)
+	if k4 != "" || cfg4.DecisionHasKey || cfg4.DecisionKeySource != "none" || cfg4.DecisionProvider != "local" {
+		t.Fatalf("切换为不同预设时不应复用原预设钥匙串 Key：cfg=%+v key=%q", cfg4, k4)
+	}
+}
+
+func TestDecisionEnvLegacyUpgradeAndExplicitKeyOnPreservedEnv(t *testing.T) {
+	clearDecisionEnv(t)
+
+	// 1. 模拟旧版无 decisionExplicit 字段且 Enabled=true, IntranetOnly=false 的云端 LLM 用户记录：
+	// 升级后即使本机存在 TYPESAFE_API_KEY，也绝不静默切换至公网 TypeSafe
+	svcLegacy, storeLegacy, _ := newTestAIService(t, nil)
+	legacyJSON := `{"enabled":true,"decisionEndpoint":"http://127.0.0.1:8000/v1/systemone","decisionModel":"decision-model","llmEndpoint":"https://api.example.test/v1/chat/completions","llmModel":"chat","intranetOnly":false,"replyTone":"concise","followUpHours":48,"autoAnalyzeOnSync":true}`
+	if _, err := storeLegacy.db.Exec(`INSERT OR REPLACE INTO app_meta(key, value) VALUES('ai_config_json', ?)`, legacyJSON); err != nil {
+		t.Fatalf("写入旧版配置夹具失败：%v", err)
+	}
+	t.Setenv(envTypesafeAPIKey, "ts-legacy-should-not-hijack")
+	gotLegacy, _ := svcLegacy.GetAIConfig()
+	if gotLegacy.DecisionProvider != "" || gotLegacy.DecisionEndpoint != defaultAIDecisionEndpoint || gotLegacy.DecisionHasKey {
+		t.Fatalf("旧版已开启 AI 且关闭内网隔离的用户升级后不应被 TYPESAFE_API_KEY 静默切到公网：%+v", gotLegacy)
+	}
+
+	// 2. 空库 TYPESAFE_API_KEY 态下直接调 SaveAIConfig 传入 DecisionAPIKey：
+	// 不得因 preservedEnv 跳过 explicit 标记而回退到 127.0.0.1:8000
+	clearDecisionEnv(t)
+	t.Setenv(envTypesafeAPIKey, "ts-env-fallback")
+	svcNew, _, _ := newTestAIService(t, nil)
+	prefill, _ := svcNew.GetAIConfig()
+	saved, err := svcNew.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           true,
+		DecisionProvider:  prefill.DecisionProvider,
+		DecisionEndpoint:  prefill.DecisionEndpoint,
+		DecisionModel:     prefill.DecisionModel,
+		DecisionAPIKey:    "ts-user-keychain-key",
+		LLMEndpoint:       prefill.LLMEndpoint,
+		LLMModel:          prefill.LLMModel,
+		IntranetOnly:      false,
+		ReplyTone:         prefill.ReplyTone,
+		FollowUpHours:     prefill.FollowUpHours,
+		AutoAnalyzeOnSync: true,
+	})
+	if err != nil {
+		t.Fatalf("传入 DecisionAPIKey 保存失败：%v", err)
+	}
+	if saved.DecisionProvider != "typesafe" || saved.DecisionEndpoint != typesafeDecisionEndpoint || saved.DecisionKeySource != "keychain" || !saved.DecisionHasKey {
+		t.Fatalf("直接传入 DecisionAPIKey 时应保留 TypeSafe 地址并优先钥匙串 Key：%+v", saved)
 	}
 }

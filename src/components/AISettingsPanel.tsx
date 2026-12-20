@@ -95,13 +95,22 @@ function isLikelyLocalOrPrivateEndpoint(raw: string): boolean {
     if (!h) return false;
     if (h === 'localhost' || h === '::1') return true;
     if (isPrivateIPv4(h)) return true;
-    // IPv4-mapped IPv6（如 ::ffff:127.0.0.1 或 ::ffff:7f00:1）
+    // IPv4-mapped IPv6（点分十进制与 WHATWG URL 规范化后的十六进制 ::ffff:7f00:1）
     const mapped = h.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
     if (mapped && isPrivateIPv4(mapped[1])) return true;
+    const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      if (isPrivateIPv4(ipv4)) return true;
+    }
     // IPv6 ULA（fc00::/7）与链路本地（fe80::/10）
     if (h.includes(':') && (/^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h))) return true;
-    // 无点号单标签内网主机名，以及常见的本机/内网后缀
-    if (!h.includes('.') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.corp')) return true;
+    // 无点号单标签内网主机名（排除公网 IPv6），以及常见的本机/内网后缀
+    if ((!h.includes('.') && !h.includes(':')) || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.corp')) {
+      return true;
+    }
     return false;
   } catch {
     return false;
@@ -135,8 +144,8 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
         if (c.decisionConfigSource === 'env' || c.decisionProvider === 'typesafe') {
           setClassifierExpanded(true);
         }
-        // 未匹配任何内置预设（自定义地址）时默认展开自定义输入框
-        if (!c.decisionProvider && c.decisionConfigSource !== 'env') {
+        // 仅在用户已显式保存了非预设自定义地址时默认展开自定义输入框
+        if (!c.decisionProvider && c.decisionConfigSource === 'settings') {
           setDecisionCustomExpanded(true);
         }
       })
@@ -241,9 +250,9 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
     cfg.decisionPresets && cfg.decisionPresets.length > 0 ? cfg.decisionPresets : DEFAULT_DECISION_PRESETS;
   const activeDecisionPreset = decisionPresets.find((p) => p.id === cfg.decisionProvider);
   const isDecisionEnvManaged = cfg.decisionConfigSource === 'env';
-  const isDecisionPublicEndpoint = activeDecisionPreset
-    ? activeDecisionPreset.isPublic
-    : !isLikelyLocalOrPrivateEndpoint(cfg.decisionEndpoint);
+  const isDecisionPublicEndpoint = cfg.decisionEndpoint.trim()
+    ? !isLikelyLocalOrPrivateEndpoint(cfg.decisionEndpoint)
+    : Boolean(activeDecisionPreset?.isPublic);
   const showDecisionEnvKeyHint =
     cfg.decisionKeySource === 'env' &&
     (cfg.decisionEnvVar !== 'TYPESAFE_API_KEY' || cfg.decisionProvider === 'typesafe');
@@ -268,10 +277,13 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
   const applyDecisionPreset = (preset: AIDecisionPreset) => {
     let nextIntranetOnly = cfg.intranetOnly;
     let hint = preset.hint;
+    const isLLMLocalOrIntranet =
+      isLikelyLocalOrPrivateEndpoint(cfg.llmEndpoint) ||
+      LLM_PRESETS.some((p) => p.intranetOnly && p.endpoint === cfg.llmEndpoint.trim());
     if (preset.isPublic) {
       nextIntranetOnly = false;
       hint = `已填入 ${preset.label} 并为你关闭上方「仅限本机与公司内网」，填写 API Key${preset.envVar ? `（或设置环境变量 ${preset.envVar}）` : ''}后点击保存生效`;
-    } else if (isLikelyLocalOrPrivateEndpoint(cfg.llmEndpoint)) {
+    } else if (isLLMLocalOrIntranet) {
       nextIntranetOnly = true;
     } else if (!cfg.intranetOnly) {
       hint = `${preset.hint}（检测到上方「阅读摘要与写信助手」仍使用公网地址，已保留「仅限本机与公司内网」为关闭）`;
@@ -549,7 +561,11 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
                     <div>
                       <span className="text-zinc-400">当前供应商：</span>
                       <span className="font-medium text-zinc-900">
-                        {activeDecisionPreset ? activeDecisionPreset.label : '自定义环境变量'}
+                        {activeDecisionPreset
+                          ? activeDecisionPreset.label
+                          : cfg.decisionEnvWarning && cfg.decisionProvider
+                            ? `未识别预设（${cfg.decisionProvider}）`
+                            : '自定义环境变量'}
                       </span>
                     </div>
                     <div>

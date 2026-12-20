@@ -296,7 +296,7 @@ func resolveDecisionEnvConfig(stored AIConfig, decisionExplicit, hasKeychainKey 
 					cfg.DecisionModel = preset.Model
 				}
 			} else if envEndpoint == "" {
-				res.envWarning = fmt.Sprintf("环境变量 AURA_DECISION_PROVIDER=%q 未匹配内置预设（当前支持：typesafe、local），已回退默认地址；如需自定义请同时设置 AURA_DECISION_ENDPOINT", envProvider)
+				res.envWarning = fmt.Sprintf("环境变量 AURA_DECISION_PROVIDER=%q 未匹配内置预设（当前支持：typesafe、local），已保留当前接口地址；如需自定义请同时设置 AURA_DECISION_ENDPOINT", envProvider)
 			}
 		case envEndpoint != "":
 			if preset, ok := findDecisionPresetByEndpoint(envEndpoint); ok {
@@ -339,6 +339,9 @@ func resolveDecisionEnvConfig(stored AIConfig, decisionExplicit, hasKeychainKey 
 			res.envKey = nativeTypesafeKey
 			res.envVar = envTypesafeAPIKey
 			res.keySource = "env"
+		} else if envProvider != "" && envProvider != base.DecisionProvider {
+			// 环境变量切换为不同预设且未提供新 Key 时，不复用旧预设保存在钥匙串中的 Key，避免凭据跨服务错发
+			res.keySource = "none"
 		}
 
 		res.cfg = normalizeAIConfig(cfg)
@@ -597,16 +600,6 @@ func (s *MailService) saveAIAPIKey(key, val string) error {
 	return s.creds.backend.Set(key, []byte(v))
 }
 
-func (s *MailService) callSystemOne(
-	ctx context.Context,
-	cfg AIConfig,
-	state any,
-	questions map[string]systemOneQuestion,
-) (systemOneResponse, int64, error) {
-	_, apiKey, _ := s.resolveDecisionAIConfig(true)
-	return s.callSystemOneWithKey(ctx, cfg, apiKey, state, questions)
-}
-
 func (s *MailService) callSystemOneWithKey(
 	ctx context.Context,
 	cfg AIConfig,
@@ -785,9 +778,12 @@ func (s *MailService) resolveDecisionAIConfig(needKey bool) (AIConfig, string, e
 	}
 
 	resolved := resolveDecisionEnvConfig(stored, decisionExplicit, keychainDecisionKey != "")
-	effectiveKey := keychainDecisionKey
-	if resolved.keySource == "env" && resolved.envKey != "" {
+	effectiveKey := ""
+	switch resolved.keySource {
+	case "env":
 		effectiveKey = resolved.envKey
+	case "keychain":
+		effectiveKey = keychainDecisionKey
 	}
 
 	cfg := resolved.cfg
@@ -842,8 +838,10 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 	// 环境变量预填态下保存开关/LLM/偏好时，保留 SQLite 原有决策配置与显式标记，防止空库首次保存或临时 env 值污染持久化记录
 	preservedEnv := envBefore.configSource == "env" &&
 		inputProvider == envBefore.cfg.DecisionProvider &&
-		inputEndpoint == envBefore.cfg.DecisionEndpoint &&
-		inputModel == envBefore.cfg.DecisionModel
+		cfg.DecisionEndpoint == envBefore.cfg.DecisionEndpoint &&
+		cfg.DecisionModel == envBefore.cfg.DecisionModel &&
+		strings.TrimSpace(input.DecisionAPIKey) == "" &&
+		!input.ClearDecisionKey
 
 	nextDecisionExplicit := storedExplicit
 	if preservedEnv {
@@ -851,8 +849,8 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 		cfg.DecisionEndpoint = stored.DecisionEndpoint
 		cfg.DecisionModel = stored.DecisionModel
 	} else if inputProvider != stored.DecisionProvider ||
-		inputEndpoint != stored.DecisionEndpoint ||
-		inputModel != stored.DecisionModel ||
+		cfg.DecisionEndpoint != stored.DecisionEndpoint ||
+		cfg.DecisionModel != stored.DecisionModel ||
 		strings.TrimSpace(input.DecisionAPIKey) != "" ||
 		input.ClearDecisionKey {
 		nextDecisionExplicit = true
@@ -897,14 +895,17 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 
 	resolved := resolveDecisionEnvConfig(savedStored, nextDecisionExplicit, nextHasKeychainKey)
 	out := resolved.cfg
-	effectiveDecisionKey := keychainDecisionKey
-	if input.ClearDecisionKey {
-		effectiveDecisionKey = ""
-	} else if strings.TrimSpace(input.DecisionAPIKey) != "" {
-		effectiveDecisionKey = strings.TrimSpace(input.DecisionAPIKey)
-	}
-	if resolved.keySource == "env" && resolved.envKey != "" {
+	effectiveDecisionKey := ""
+	switch resolved.keySource {
+	case "env":
 		effectiveDecisionKey = resolved.envKey
+	case "keychain":
+		effectiveDecisionKey = keychainDecisionKey
+		if input.ClearDecisionKey {
+			effectiveDecisionKey = ""
+		} else if strings.TrimSpace(input.DecisionAPIKey) != "" {
+			effectiveDecisionKey = strings.TrimSpace(input.DecisionAPIKey)
+		}
 	}
 	out.DecisionHasKey = effectiveDecisionKey != ""
 	out.DecisionConfigSource = resolved.configSource

@@ -1360,10 +1360,10 @@ ON CONFLICT(email) DO UPDATE SET
 // ---- 双层 AI 配置与邮件 AI 元数据持久化 ----
 
 // storedAIConfigRecord 是持久化到 app_meta.ai_config_json 的内部包装结构体，
-// 额外记录用户是否显式保存过决策模型配置（不暴露给前端契约）。
+// 额外记录用户是否显式保存过决策模型配置（使用 *bool 区分旧版缺失字段与新版显式 false，不暴露给前端契约）。
 type storedAIConfigRecord struct {
 	AIConfig
-	DecisionExplicit bool `json:"decisionExplicit,omitempty"`
+	DecisionExplicit *bool `json:"decisionExplicit,omitempty"`
 }
 
 func inferDecisionExplicit(cfg AIConfig) bool {
@@ -1390,16 +1390,15 @@ func (s *MailStore) GetAIConfigWithMeta() (AIConfig, bool, bool) {
 	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'ai_config_json'`).Scan(&raw); err == nil && strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &rec)
 		hasSaved = true
-		// 兼容历史记录：旧版没有 decisionExplicit 字段时，若决策字段偏离默认占位值仍视为显式配置
-		decisionExplicit = rec.DecisionExplicit || inferDecisionExplicit(rec.AIConfig)
+		if rec.DecisionExplicit != nil {
+			decisionExplicit = *rec.DecisionExplicit
+		} else {
+			// 兼容历史记录：若旧版无 decisionExplicit 字段且已开启 AI 并关闭内网隔离，保守视为显式保留原默认本机地址，
+			// 防止升级后因本机恰有 TYPESAFE_API_KEY 静默切换至公网服务
+			decisionExplicit = inferDecisionExplicit(rec.AIConfig) || (rec.Enabled && !rec.IntranetOnly)
+		}
 	}
 	return normalizeAIConfig(rec.AIConfig), hasSaved, decisionExplicit
-}
-
-// GetAIConfigWithStatus 读取持久化 AI 配置并返回 SQLite 中是否已存在显式保存记录。
-func (s *MailStore) GetAIConfigWithStatus() (AIConfig, bool) {
-	cfg, hasSaved, _ := s.GetAIConfigWithMeta()
-	return cfg, hasSaved
 }
 
 func (s *MailStore) GetAIConfig() AIConfig {
@@ -1419,9 +1418,10 @@ func (s *MailStore) SaveAIConfigWithMeta(cfg AIConfig, decisionExplicit bool) (A
 	clean.DecisionEnvVar = ""
 	clean.DecisionEnvWarning = ""
 	clean.DecisionPresets = nil
+	explicit := decisionExplicit
 	rec := storedAIConfigRecord{
 		AIConfig:         clean,
-		DecisionExplicit: decisionExplicit,
+		DecisionExplicit: &explicit,
 	}
 	raw, err := json.Marshal(rec)
 	if err != nil {
