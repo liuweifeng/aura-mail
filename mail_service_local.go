@@ -497,6 +497,9 @@ func applyStoredSearchIdentities(store *MailStore, prepared []MessageSummary, pe
 // ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。
 // 本地星标始终以用户本次操作为准；服务器同步失败时返回错误并提示「本地已更新，暂未同步到服务器」，绝不静默成功。
 func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bool, error) {
+	unlock := s.lockStatusWrite(messageID, outboxFieldStar)
+	defer unlock()
+
 	store, err := s.ensureStore()
 	if err != nil {
 		return false, err
@@ -514,19 +517,22 @@ func (s *MailService) ToggleLocalStar(ctx context.Context, messageID string) (bo
 		return next, nil
 	}
 	payload := encodeOutboxBool(next)
-	preRev, hasPre, _ := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldStar, payload, s.outboxNow().UnixMilli())
+	preRev, _, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldStar, payload, s.outboxNow().UnixMilli())
 	secret, secErr := s.resolveValidSecret(ctx, acc)
 	if secErr != nil {
-		return next, s.recordPendingStatusWriteQueuedOrFail(store, acc.ID, messageID, outboxFieldStar, payload, preRev, hasPre, "已更新本地星标", secErr)
+		return next, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldStar, payload, preRev, hasPre, preErr, false, "已更新本地星标", secErr)
 	}
 	easWriteAttempted, syncErr := s.syncMessageStarRemote(ctx, store, acc, secret, summary, next)
-	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地 local_starred，这里以用户本次操作为准重新落库
+	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地 local_starred，这里在细粒度锁保护下以用户本次操作为准重新落库
 	_ = store.SetLocalStarred(messageID, next)
-	return next, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldStar, payload, preRev, hasPre, easWriteAttempted, "已更新本地星标", syncErr)
+	return next, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldStar, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地星标", syncErr)
 }
 
 // UpdateMessageCategories 更新单封邮件的颜色分类标签，并在未锁定只读保护时同步回写至 Exchange 服务器。
 func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID string, categories []string) ([]string, error) {
+	unlock := s.lockStatusWrite(messageID, outboxFieldCategories)
+	defer unlock()
+
 	store, err := s.ensureStore()
 	if err != nil {
 		return nil, err
@@ -555,15 +561,23 @@ func (s *MailService) UpdateMessageCategories(ctx context.Context, messageID str
 	}
 	removed := diffRemovedCategories(summary.Categories, clean)
 	payload := encodeOutboxCategories(clean, removed)
-	preRev, hasPre, _ := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldCategories, payload, s.outboxNow().UnixMilli())
+	preRev, mergedPayload, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldCategories, payload, s.outboxNow().UnixMilli())
+	effectiveRemoved := removed
+	if hasPre {
+		// 队列中若已有离线分类变更，使用合并后的 Removed 集合，防止 IMAP 恢复在线调用时漏删历史旧标签
+		if merged, dErr := decodeOutboxCategories(mergedPayload); dErr == nil {
+			effectiveRemoved = merged.Removed
+			payload = mergedPayload
+		}
+	}
 	secret, sErr := s.resolveValidSecret(ctx, acc)
 	if sErr != nil {
-		return clean, s.recordPendingStatusWriteQueuedOrFail(store, acc.ID, messageID, outboxFieldCategories, payload, preRev, hasPre, "已更新本地标签", sErr)
+		return clean, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldCategories, payload, preRev, hasPre, preErr, false, "已更新本地标签", sErr)
 	}
-	easWriteAttempted, syncErr := s.syncMessageCategoriesRemote(ctx, store, acc, secret, summary, removed, clean)
-	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地分类，这里以用户本次修改为准重新落库
+	easWriteAttempted, syncErr := s.syncMessageCategoriesRemote(ctx, store, acc, secret, summary, effectiveRemoved, clean)
+	// EAS 自愈刷新目录快照可能用服务器旧状态覆盖本地分类，这里在细粒度锁保护下以用户本次修改为准重新落库
 	_, _ = store.UpdateMessageCategories(messageID, clean)
-	return clean, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldCategories, payload, preRev, hasPre, easWriteAttempted, "已更新本地标签", syncErr)
+	return clean, s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldCategories, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地标签", syncErr)
 }
 
 // ListCategoryPresets 返回从服务器 CategoryList 同步及本地已使用的分类颜色列表。

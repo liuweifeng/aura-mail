@@ -12,6 +12,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,11 @@ const (
 	outboxMaxAttempts     = 12
 	outboxFlushBatchLimit = 20
 	outboxFlushTimeout    = 10 * time.Second
+)
+
+var (
+	outboxURLQueryRe  = regexp.MustCompile(`(https?://[^\s?]+)\?[^\s"'<>]*`)
+	outboxControlWSRe = regexp.MustCompile(`[\r\n\t]+`)
 )
 
 // PendingStatusWrite 表示 SQLite 中一条待同步到服务器的幂等状态修改记录。
@@ -59,7 +65,8 @@ func (s *MailService) outboxNow() time.Time {
 	return time.Now()
 }
 
-// tryLockOutboxFlush 按账号非阻塞加锁，保证同一账号同时只有一个 Outbox 消费循环（最外层锁）。
+// 锁序：bgPollMu -> outboxFlushLocks[accountID] -> statusWriteLocks[msg+field] -> easFolderOpLocks -> easFolderSyncMu / store.mu
+
 func (s *MailService) tryLockOutboxFlush(accountID string) (func(), bool) {
 	s.outboxFlushMu.Lock()
 	if s.outboxFlushLocks == nil {
@@ -71,6 +78,35 @@ func (s *MailService) tryLockOutboxFlush(accountID string) (func(), bool) {
 		s.outboxFlushLocks[accountID] = mu
 	}
 	s.outboxFlushMu.Unlock()
+	if !mu.TryLock() {
+		return nil, false
+	}
+	return mu.Unlock, true
+}
+
+func (s *MailService) getStatusWriteLock(messageID, field string) *sync.Mutex {
+	key := messageID + "\x00" + field
+	s.statusWriteMu.Lock()
+	if s.statusWriteLocks == nil {
+		s.statusWriteLocks = make(map[string]*sync.Mutex)
+	}
+	mu := s.statusWriteLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.statusWriteLocks[key] = mu
+	}
+	s.statusWriteMu.Unlock()
+	return mu
+}
+
+func (s *MailService) lockStatusWrite(messageID, field string) func() {
+	mu := s.getStatusWriteLock(messageID, field)
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *MailService) tryLockStatusWrite(messageID, field string) (func(), bool) {
+	mu := s.getStatusWriteLock(messageID, field)
 	if !mu.TryLock() {
 		return nil, false
 	}
@@ -140,10 +176,11 @@ func dedupeTrimmedStrings(in []string) []string {
 		if v == "" {
 			continue
 		}
-		if _, ok := seen[v]; ok {
+		key := strings.ToLower(v)
+		if _, ok := seen[key]; ok {
 			continue
 		}
-		seen[v] = struct{}{}
+		seen[key] = struct{}{}
 		out = append(out, v)
 	}
 	return out
@@ -153,9 +190,12 @@ func diffRemovedCategories(prev, next []string) []string {
 	if len(prev) == 0 {
 		return nil
 	}
+	// 使用小写键比较，防止 IMAP 大小写不敏感关键字在 CatA -> CatB -> cata 回滚时误删目标标签
 	keep := make(map[string]struct{}, len(next))
 	for _, n := range next {
-		keep[strings.TrimSpace(n)] = struct{}{}
+		if v := strings.ToLower(strings.TrimSpace(n)); v != "" {
+			keep[v] = struct{}{}
+		}
 	}
 	var removed []string
 	for _, old := range prev {
@@ -163,14 +203,14 @@ func diffRemovedCategories(prev, next []string) []string {
 		if v == "" {
 			continue
 		}
-		if _, ok := keep[v]; !ok {
+		if _, ok := keep[strings.ToLower(v)]; !ok {
 			removed = append(removed, v)
 		}
 	}
 	return dedupeTrimmedStrings(removed)
 }
 
-// mergeOutboxCategoriesPayload 合并同一邮件连续离线修改分类的待删除集合。
+// mergeOutboxCategoriesPayload 合并同一邮件连续离线修改分类的待删除集合（大小写无关去重）。
 func mergeOutboxCategoriesPayload(existingRaw, incomingRaw string) string {
 	next, err := decodeOutboxCategories(incomingRaw)
 	if err != nil {
@@ -182,7 +222,9 @@ func mergeOutboxCategoriesPayload(existingRaw, incomingRaw string) string {
 	}
 	keep := make(map[string]struct{}, len(next.Categories))
 	for _, c := range next.Categories {
-		keep[strings.TrimSpace(c)] = struct{}{}
+		if v := strings.ToLower(strings.TrimSpace(c)); v != "" {
+			keep[v] = struct{}{}
+		}
 	}
 	mergedRemoved := make([]string, 0, len(old.Removed)+len(old.Categories)+len(next.Removed))
 	for _, list := range [][]string{old.Removed, old.Categories, next.Removed} {
@@ -191,7 +233,7 @@ func mergeOutboxCategoriesPayload(existingRaw, incomingRaw string) string {
 			if v == "" {
 				continue
 			}
-			if _, ok := keep[v]; ok {
+			if _, ok := keep[strings.ToLower(v)]; ok {
 				continue
 			}
 			mergedRemoved = append(mergedRemoved, v)
@@ -200,14 +242,17 @@ func mergeOutboxCategoriesPayload(existingRaw, incomingRaw string) string {
 	return encodeOutboxCategories(next.Categories, mergedRemoved)
 }
 
-func compactOutboxError(err error) string {
+// sanitizeOutboxError 脱敏 URL 查询参数（如 EAS User=/DeviceId=）并清理控制字符，防止敏感信息留存与日志注入。
+func sanitizeOutboxError(err error) string {
 	if err == nil {
 		return ""
 	}
 	msg := strings.TrimSpace(err.Error())
+	msg = outboxURLQueryRe.ReplaceAllString(msg, "$1?redacted")
+	msg = outboxControlWSRe.ReplaceAllString(msg, " ")
 	runes := []rune(msg)
-	if len(runes) > 300 {
-		return string(runes[:300]) + "…"
+	if len(runes) > 240 {
+		return string(runes[:240]) + "…"
 	}
 	return msg
 }
@@ -229,24 +274,35 @@ func withStatusWriteQueuedHint(prefix string, err error) error {
 }
 
 // isRetryableStatusWriteError 区分可重试的弱网/临时服务端故障与不可重试的永久错误。
+// context.Canceled 由消费端单独判断，不计为故障也不丢弃任务。
 func isRetryableStatusWriteError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
+	}
+	var ewsErr *ewsRequestError
+	if errors.As(err, &ewsErr) && ewsErr != nil {
+		if ewsErr.HTTPStatus == 401 || ewsErr.HTTPStatus == 403 || ewsErr.HTTPStatus == 404 || strings.EqualFold(ewsErr.ResponseCode, "ErrorItemNotFound") {
+			return false
+		}
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
 		return true
 	}
 	msg := strings.ToLower(strings.TrimSpace(err.Error()))
-	// 认证/授权/凭据失效、参数或协议非法、远端对象永久不存在均属于不可重试错误
+	// 使用精确状态码上下文匹配，避免误伤 trace/request ID 中恰好包含 401/403 的临时错误
 	nonRetryableMarkers := []string{
-		"401", "403", "unauthorized", "forbidden",
+		"http 401", "http 403", "http 404",
+		"status 401", "status 403", "status 404",
+		"（401）", "（403）", "(401)", "(403)",
+		"401 unauthorized", "403 forbidden",
+		"unauthorized", "forbidden",
 		"认证失败", "凭据", "钥匙串", "token 已失效", "登录已过期",
 		"暂不支持的协议", "非法字符", "不能包含空格", "invalid character",
-		"必须是合法的 https", "http 404", "status 404", "erroritemnotfound",
+		"必须是合法的 https", "erroritemnotfound",
 	}
 	for _, marker := range nonRetryableMarkers {
 		if strings.Contains(msg, marker) {
@@ -258,9 +314,20 @@ func isRetryableStatusWriteError(err error) bool {
 
 // ---- SQLite pending_status_writes 持久化存取 ----
 
+func accountWritableLocked(db *sql.DB, accountID string) bool {
+	var readOnly, paused int
+	if err := db.QueryRow(`SELECT read_only_mode, paused FROM accounts WHERE id = ?`, accountID).Scan(&readOnly, &paused); err != nil {
+		return false
+	}
+	return readOnly == 0 && paused == 0
+}
+
 func (s *MailStore) UpsertPendingStatusWrite(accountID, messageID, field, payloadJSON, lastErr string, nextRetryAt int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !accountWritableLocked(s.db, accountID) {
+		return 0, nil
+	}
 	nowMs := time.Now().UnixMilli()
 	var oldRev int64
 	var oldPayload string
@@ -290,19 +357,22 @@ func (s *MailStore) UpsertPendingStatusWrite(accountID, messageID, field, payloa
 	return 1, iErr
 }
 
-// UpdatePendingStatusWriteIfExists 仅在队列中原本已存在该 (message_id, field) 记录时升级 revision 并更新目标值，
-// 保证正常在线路径（队列为空）0 次写盘。
-func (s *MailStore) UpdatePendingStatusWriteIfExists(accountID, messageID, field, payloadJSON string, nextRetryAt int64) (int64, bool, error) {
+// UpdatePendingStatusWriteIfExists 仅在队列中原本已存在该 (message_id, field) 记录时升级 revision 并返回合并后的载荷；
+// 正常在线路径（队列为空）0 次写盘。
+func (s *MailStore) UpdatePendingStatusWriteIfExists(accountID, messageID, field, payloadJSON string, nextRetryAt int64) (int64, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !accountWritableLocked(s.db, accountID) {
+		return 0, payloadJSON, false, nil
+	}
 	var oldRev int64
 	var oldPayload string
 	err := s.db.QueryRow(`SELECT revision, payload_json FROM pending_status_writes WHERE message_id = ? AND field = ?`, messageID, field).Scan(&oldRev, &oldPayload)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return 0, payloadJSON, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, payloadJSON, false, err
 	}
 	finalPayload := payloadJSON
 	if field == outboxFieldCategories {
@@ -315,7 +385,17 @@ func (s *MailStore) UpdatePendingStatusWriteIfExists(accountID, messageID, field
 		 WHERE message_id = ? AND field = ?`,
 		accountID, finalPayload, newRev, nextRetryAt, time.Now().UnixMilli(), messageID, field,
 	)
-	return newRev, uErr == nil, uErr
+	return newRev, finalPayload, uErr == nil, uErr
+}
+
+func (s *MailStore) GetPendingStatusWriteRevision(messageID, field string) (int64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var rev int64
+	if err := s.db.QueryRow(`SELECT revision FROM pending_status_writes WHERE message_id = ? AND field = ?`, messageID, field).Scan(&rev); err != nil {
+		return 0, false
+	}
+	return rev, true
 }
 
 func (s *MailStore) CompletePendingStatusWriteIfRevision(messageID, field string, expectedRev int64) error {
@@ -325,8 +405,11 @@ func (s *MailStore) CompletePendingStatusWriteIfRevision(messageID, field string
 	return err
 }
 
-func (s *MailStore) DeletePendingStatusWriteIfRevision(messageID, field string, expectedRev int64) error {
-	return s.CompletePendingStatusWriteIfRevision(messageID, field, expectedRev)
+func (s *MailStore) DeletePendingStatusWrite(messageID, field string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM pending_status_writes WHERE message_id = ? AND field = ?`, messageID, field)
+	return err
 }
 
 func (s *MailStore) MarkPendingStatusWriteFailed(messageID, field string, expectedRev int64, nextRetryAt int64, lastErr string) (bool, error) {
@@ -363,12 +446,19 @@ func (s *MailStore) ClearAccountPendingStatusWrites(accountID string) error {
 	return err
 }
 
-func (s *MailStore) CountDuePendingStatusWrites(nowMs int64) int {
+func (s *MailStore) HasDuePendingStatusWrites(nowMs int64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var n int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pending_status_writes WHERE next_retry_at <= ?`, nowMs).Scan(&n)
-	return n
+	var exists int
+	_ = s.db.QueryRow(
+		`SELECT EXISTS(
+			SELECT 1 FROM pending_status_writes p
+			JOIN accounts a ON a.id = p.account_id
+			WHERE a.paused = 0 AND p.next_retry_at <= ?
+		)`,
+		nowMs,
+	).Scan(&exists)
+	return exists != 0
 }
 
 func (s *MailStore) ListDuePendingStatusWrites(accountID string, nowMs int64, limit int) ([]PendingStatusWrite, error) {
@@ -426,6 +516,37 @@ func (s *MailStore) ListAllPendingStatusWrites(accountID string) ([]PendingStatu
 	return scanPendingStatusWrites(rows)
 }
 
+// ListFolderEASLocalReadRows 查询某目录下全部带 EAS 身份且本地已读的邮件（无 500 条限制，含已归档邮件）。
+func (s *MailStore) ListFolderEASLocalReadRows(accountID, folderID string) ([]MessageSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(
+		`SELECT id, subject, sender_name, sender_email, received_at, is_read, eas_remote_id
+		 FROM messages
+		 WHERE account_id = ? AND folder_id = ? AND eas_remote_id != '' AND is_read = 1`,
+		accountID, folderID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MessageSummary
+	for rows.Next() {
+		var m MessageSummary
+		var isRead int
+		var easID string
+		if err := rows.Scan(&m.ID, &m.Subject, &m.SenderName, &m.SenderEmail, &m.ReceivedAt, &isRead, &easID); err != nil {
+			return nil, err
+		}
+		m.AccountID = accountID
+		m.FolderID = folderID
+		m.IsRead = isRead != 0
+		m.HasEASIdentity = strings.TrimSpace(easID) != ""
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func scanPendingStatusWrites(rows *sql.Rows) ([]PendingStatusWrite, error) {
 	var out []PendingStatusWrite
 	for rows.Next() {
@@ -438,28 +559,48 @@ func scanPendingStatusWrites(rows *sql.Rows) ([]PendingStatusWrite, error) {
 	return out, rows.Err()
 }
 
+// recordPendingStatusWriteOutcome 统一处理在线状态写回结果与重试入队。
 func (s *MailService) recordPendingStatusWriteOutcome(
 	store *MailStore,
 	accountID, messageID, field, payloadJSON string,
 	preRev int64,
 	hasPre bool,
+	preErr error,
 	easAttempted bool,
 	prefix string,
 	syncErr error,
 ) error {
 	if syncErr == nil {
 		if hasPre {
-			_ = store.CompletePendingStatusWriteIfRevision(messageID, field, preRev)
+			if err := store.CompletePendingStatusWriteIfRevision(messageID, field, preRev); err != nil {
+				log.Printf("[outbox] 清理已完成状态失败 field=%s err=%q", field, sanitizeOutboxError(err))
+			}
+		} else if preErr != nil {
+			// 前置查询异常时保守做一次无条件清理，避免残留旧任务反向覆写服务器
+			if err := store.DeletePendingStatusWrite(messageID, field); err != nil {
+				log.Printf("[outbox] 兜底清理状态失败 field=%s err=%q", field, sanitizeOutboxError(err))
+			}
 		}
 		return nil
+	}
+	if errors.Is(syncErr, context.Canceled) {
+		if easAttempted {
+			return withEASWriteHint(syncErr)
+		}
+		return fmt.Errorf("%s，但同步至服务器失败：%w", prefix, syncErr)
 	}
 	if isRetryableStatusWriteError(syncErr) {
 		// 首次失败将 next_retry_at 设为当前时刻，保证用户恢复网络后点同步或下一拍 30s 轮询可立即补写；
 		// 仅在后续后台重试继续失败时才按指数退避（30s -> 1m -> 2m -> 5m -> 10m -> 15m）拉长间隔。
+		cleanErr := sanitizeOutboxError(syncErr)
 		if hasPre {
-			_, _ = store.MarkPendingStatusWriteFailed(messageID, field, preRev, s.outboxNow().UnixMilli(), compactOutboxError(syncErr))
+			if _, err := store.MarkPendingStatusWriteFailed(messageID, field, preRev, s.outboxNow().UnixMilli(), cleanErr); err != nil {
+				log.Printf("[outbox] 记录状态写回失败次数异常 field=%s err=%q", field, sanitizeOutboxError(err))
+			}
 		} else {
-			_, _ = store.UpsertPendingStatusWrite(accountID, messageID, field, payloadJSON, compactOutboxError(syncErr), s.outboxNow().UnixMilli())
+			if _, err := store.UpsertPendingStatusWrite(accountID, messageID, field, payloadJSON, cleanErr, s.outboxNow().UnixMilli()); err != nil {
+				log.Printf("[outbox] 入队状态写回异常 field=%s err=%q", field, sanitizeOutboxError(err))
+			}
 		}
 		if easAttempted {
 			return withEASWriteHintQueued(syncErr)
@@ -467,7 +608,7 @@ func (s *MailService) recordPendingStatusWriteOutcome(
 		return withStatusWriteQueuedHint(prefix, syncErr)
 	}
 	if hasPre {
-		_ = store.DeletePendingStatusWriteIfRevision(messageID, field, preRev)
+		_ = store.CompletePendingStatusWriteIfRevision(messageID, field, preRev)
 	}
 	if easAttempted {
 		return withEASWriteHint(syncErr)
@@ -475,33 +616,37 @@ func (s *MailService) recordPendingStatusWriteOutcome(
 	return fmt.Errorf("%s，但同步至服务器失败：%w", prefix, syncErr)
 }
 
-func (s *MailService) recordPendingStatusWriteQueuedOrFail(
-	store *MailStore,
-	accountID, messageID, field, payloadJSON string,
-	preRev int64,
-	hasPre bool,
-	prefix string,
-	err error,
-) error {
-	return s.recordPendingStatusWriteOutcome(store, accountID, messageID, field, payloadJSON, preRev, hasPre, false, prefix, err)
-}
-
 // ---- 同步入库保护 ----
 
-// restorePendingStatusWritesForFolder 在远端元数据同步入库后，用本地待同步队列中的最新目标值覆盖服务器旧状态。
-func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, accountID, folderID string) {
+// restorePendingStatusWritesForFolder 在远端元数据同步入库后，用本地待同步队列中的最新目标值覆盖服务器旧状态，
+// 并在 read 状态实际变化且未归档时联动调整 folders.unread_count。返回是否恢复了 read 字段。
+func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, accountID, folderID string) bool {
 	if store == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(folderID) == "" {
-		return
+		return false
 	}
 	items, err := store.ListPendingStatusWritesByFolder(accountID, folderID)
 	if err != nil || len(items) == 0 {
-		return
+		return false
 	}
+	restoredRead := false
 	for _, item := range items {
 		switch item.Field {
 		case outboxFieldRead:
-			if v, err := decodeOutboxBool(item.PayloadJSON); err == nil {
-				_ = store.MarkLocalRead(item.MessageID, v)
+			wantRead, dErr := decodeOutboxBool(item.PayloadJSON)
+			if dErr != nil {
+				continue
+			}
+			cur, gErr := store.GetMessageSummary(item.MessageID)
+			if gErr == nil && cur.IsRead != wantRead {
+				_ = store.MarkLocalRead(item.MessageID, wantRead)
+				if !cur.LocalArchived {
+					if wantRead {
+						store.AdjustFolderUnreadDelta(folderID, -1)
+					} else {
+						store.AdjustFolderUnreadDelta(folderID, 1)
+					}
+				}
+				restoredRead = true
 			}
 		case outboxFieldStar:
 			if v, err := decodeOutboxBool(item.PayloadJSON); err == nil {
@@ -513,6 +658,7 @@ func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, acco
 			}
 		}
 	}
+	return restoredRead
 }
 
 // ---- 共享的底层远端状态写回函数 ----
@@ -690,17 +836,17 @@ func (s *MailService) syncMessageCategoriesRemote(
 			return s.getEASClient().UpdateCategories(cc, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, fldID, syncKey, msgID, clean, updater)
 		})
 	case ProviderIMAP:
-		keep := make(map[string]bool, len(clean))
+		keep := make(map[string]struct{}, len(clean))
 		var add []imap.Flag
 		for _, name := range clean {
-			keep[name] = true
+			keep[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
 			if flag, fErr := imapCategoryFlag(name); fErr == nil {
 				add = append(add, flag)
 			}
 		}
 		var remove []imap.Flag
 		for _, name := range removedCategories {
-			if keep[name] {
+			if _, ok := keep[strings.ToLower(strings.TrimSpace(name))]; ok {
 				continue
 			}
 			if flag, fErr := imapCategoryFlag(name); fErr == nil {
@@ -718,8 +864,11 @@ func (s *MailService) syncMessageCategoriesRemote(
 
 // ---- Outbox 消费引擎 ----
 
-// flushPendingStatusWrites 安全消费指定账号下到期的幂等状态写回任务（单飞、限时、只读保护优先）。
+// flushPendingStatusWrites 安全消费指定账号下到期的幂等状态写回任务（单飞、细粒度互斥、逐条复检只读/暂停）。
 func (s *MailService) flushPendingStatusWrites(ctx context.Context, accountID string) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	unlock, ok := s.tryLockOutboxFlush(accountID)
 	if !ok {
 		return 0
@@ -751,20 +900,54 @@ func (s *MailService) flushPendingStatusWrites(ctx context.Context, accountID st
 
 	secret, secErr := s.resolveValidSecret(fCtx, acc)
 	if secErr != nil {
+		if errors.Is(secErr, context.Canceled) && (ctx.Err() != nil || fCtx.Err() != nil) {
+			return 0
+		}
+		// 凭据获取失败也必须推进退避，避免 30s ticker 引发钥匙串弹窗或 OAuth 刷新风暴
+		cleanErr := sanitizeOutboxError(secErr)
+		for _, item := range items {
+			nextRetryAt := s.outboxNow().Add(outboxBackoffDuration(item.Attempts + 1)).UnixMilli()
+			dropped, _ := store.MarkPendingStatusWriteFailed(item.MessageID, item.Field, item.Revision, nextRetryAt, cleanErr)
+			if dropped {
+				log.Printf("[outbox] 凭据持续不可用，放弃状态写回 account=%s field=%s err=%q", accountID, item.Field, cleanErr)
+			}
+		}
 		return 0
 	}
 
 	flushed := 0
 	consecutiveTransportFailures := 0
 	for _, item := range items {
-		if fCtx.Err() != nil {
+		if ctx.Err() != nil || fCtx.Err() != nil {
 			break
 		}
+		// 每条远端写回前复检账号状态，确保中途开启只读锁或暂停立即停止
+		latestAcc, aErr := store.GetAccount(accountID)
+		if aErr != nil || latestAcc.Paused {
+			break
+		}
+		if latestAcc.ReadOnlyMode {
+			_ = store.ClearAccountPendingStatusWrites(accountID)
+			break
+		}
+
+		unlockItem, locked := s.tryLockStatusWrite(item.MessageID, item.Field)
+		if !locked {
+			continue
+		}
+
+		curRev, exists := store.GetPendingStatusWriteRevision(item.MessageID, item.Field)
+		if !exists || curRev != item.Revision {
+			unlockItem()
+			continue
+		}
+
 		summary, gErr := store.GetMessageSummary(item.MessageID)
 		if gErr != nil {
 			if errors.Is(gErr, sql.ErrNoRows) {
-				_ = store.DeletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
 			}
+			unlockItem()
 			continue
 		}
 
@@ -773,50 +956,72 @@ func (s *MailService) flushPendingStatusWrites(ctx context.Context, accountID st
 		case outboxFieldRead:
 			isRead, dErr := decodeOutboxBool(item.PayloadJSON)
 			if dErr != nil {
-				_ = store.DeletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				unlockItem()
 				continue
 			}
-			_, writeErr = s.syncMessageReadRemote(fCtx, store, acc, secret, summary, isRead)
-			_ = store.MarkLocalRead(item.MessageID, isRead)
+			_, writeErr = s.syncMessageReadRemote(fCtx, store, latestAcc, secret, summary, isRead)
+			if writeErr == nil {
+				_ = store.MarkLocalRead(item.MessageID, isRead)
+			}
 		case outboxFieldStar:
 			starred, dErr := decodeOutboxBool(item.PayloadJSON)
 			if dErr != nil {
-				_ = store.DeletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				unlockItem()
 				continue
 			}
-			_, writeErr = s.syncMessageStarRemote(fCtx, store, acc, secret, summary, starred)
-			_ = store.SetLocalStarred(item.MessageID, starred)
+			_, writeErr = s.syncMessageStarRemote(fCtx, store, latestAcc, secret, summary, starred)
+			if writeErr == nil {
+				_ = store.SetLocalStarred(item.MessageID, starred)
+			}
 		case outboxFieldCategories:
 			payload, dErr := decodeOutboxCategories(item.PayloadJSON)
 			if dErr != nil {
-				_ = store.DeletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+				unlockItem()
 				continue
 			}
-			_, writeErr = s.syncMessageCategoriesRemote(fCtx, store, acc, secret, summary, payload.Removed, payload.Categories)
-			_, _ = store.UpdateMessageCategories(item.MessageID, payload.Categories)
+			_, writeErr = s.syncMessageCategoriesRemote(fCtx, store, latestAcc, secret, summary, payload.Removed, payload.Categories)
+			if writeErr == nil {
+				_, _ = store.UpdateMessageCategories(item.MessageID, payload.Categories)
+			}
 		default:
-			_ = store.DeletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+			_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+			unlockItem()
 			continue
 		}
 
 		if writeErr == nil {
-			_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
-			flushed++
+			if err := store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision); err != nil {
+				log.Printf("[outbox] 清理已完成任务失败 account=%s field=%s err=%q", accountID, item.Field, sanitizeOutboxError(err))
+			} else {
+				flushed++
+			}
 			consecutiveTransportFailures = 0
+			unlockItem()
 			continue
 		}
 
+		if errors.Is(writeErr, context.Canceled) && (ctx.Err() != nil || fCtx.Err() != nil) {
+			unlockItem()
+			break
+		}
+
 		if !isRetryableStatusWriteError(writeErr) {
-			log.Printf("[outbox] 丢弃不可重试状态写回 account=%s field=%s err=%v", accountID, item.Field, compactOutboxError(writeErr))
-			_ = store.DeletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+			log.Printf("[outbox] 丢弃不可重试状态写回 account=%s field=%s err=%q", accountID, item.Field, sanitizeOutboxError(writeErr))
+			_ = store.CompletePendingStatusWriteIfRevision(item.MessageID, item.Field, item.Revision)
+			unlockItem()
 			continue
 		}
 
 		nextRetryAt := s.outboxNow().Add(outboxBackoffDuration(item.Attempts + 1)).UnixMilli()
-		dropped, _ := store.MarkPendingStatusWriteFailed(item.MessageID, item.Field, item.Revision, nextRetryAt, compactOutboxError(writeErr))
+		cleanErr := sanitizeOutboxError(writeErr)
+		dropped, _ := store.MarkPendingStatusWriteFailed(item.MessageID, item.Field, item.Revision, nextRetryAt, cleanErr)
 		if dropped {
-			log.Printf("[outbox] 状态写回达到最大重试次数后放弃 account=%s field=%s err=%v", accountID, item.Field, compactOutboxError(writeErr))
+			log.Printf("[outbox] 状态写回达到最大重试次数后放弃 account=%s field=%s err=%q", accountID, item.Field, cleanErr)
 		}
+		unlockItem()
 		consecutiveTransportFailures++
 		if consecutiveTransportFailures >= 2 {
 			// 连续网络/服务端失败说明通道当前不可用，提前结束本轮避免逐条空等超时
@@ -830,12 +1035,15 @@ func (s *MailService) flushPendingStatusWrites(ctx context.Context, accountID st
 	return flushed
 }
 
-func (s *MailService) flushDuePendingStatusWritesSafe() {
+func (s *MailService) flushDuePendingStatusWritesSafe(ctx context.Context) {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
 	store, err := s.ensureStore()
 	if err != nil {
 		return
 	}
-	if store.CountDuePendingStatusWrites(s.outboxNow().UnixMilli()) == 0 {
+	if !store.HasDuePendingStatusWrites(s.outboxNow().UnixMilli()) {
 		return
 	}
 	accounts, err := store.ListAccounts()
@@ -843,6 +1051,9 @@ func (s *MailService) flushDuePendingStatusWritesSafe() {
 		return
 	}
 	for _, acc := range accounts {
+		if ctx.Err() != nil {
+			return
+		}
 		if acc.Paused {
 			continue
 		}
@@ -850,6 +1061,6 @@ func (s *MailService) flushDuePendingStatusWritesSafe() {
 			_ = store.ClearAccountPendingStatusWrites(acc.ID)
 			continue
 		}
-		s.flushPendingStatusWrites(context.Background(), acc.ID)
+		s.flushPendingStatusWrites(ctx, acc.ID)
 	}
 }

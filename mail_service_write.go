@@ -602,6 +602,9 @@ func (s *MailService) DeleteMessage(ctx context.Context, messageID string) error
 
 // SetMessageRead 更新本地已读/未读状态；当账号未锁定只读保护时同步至 Exchange 服务器，并联动未读计数。
 func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRead bool) error {
+	unlock := s.lockStatusWrite(messageID, outboxFieldRead)
+	defer unlock()
+
 	store, err := s.ensureStore()
 	if err != nil {
 		return err
@@ -630,16 +633,16 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 		return nil
 	}
 	payload := encodeOutboxBool(isRead)
-	preRev, hasPre, _ := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldRead, payload, s.outboxNow().UnixMilli())
+	preRev, _, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldRead, payload, s.outboxNow().UnixMilli())
 	secret, err := s.resolveValidSecret(ctx, acc)
 	if err != nil {
-		return s.recordPendingStatusWriteQueuedOrFail(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, "已更新本地状态", err)
+		return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, preErr, false, "已更新本地状态", err)
 	}
 	easWriteAttempted, syncErr := s.syncMessageReadRemote(ctx, store, acc, secret, prevSummary, isRead)
 	// EAS 自愈重试/补齐 ServerId 时会刷新目录快照并 upsert 服务器旧状态（此时服务器尚未被本次回写修改），
-	// 可能把本地刚设置的 is_read 覆盖回旧值；这里以用户本次操作为准重新落库，保证本地与最终服务器状态一致。
+	// 可能把本地刚设置的 is_read 覆盖回旧值；这里在细粒度锁保护下以用户本次操作为准重新落库。
 	_ = store.MarkLocalRead(messageID, isRead)
-	return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, easWriteAttempted, "已更新本地状态", syncErr)
+	return s.recordPendingStatusWriteOutcome(store, acc.ID, messageID, outboxFieldRead, payload, preRev, hasPre, preErr, easWriteAttempted, "已更新本地状态", syncErr)
 }
 
 // ---- 文件夹管理与邮件移动 / 批处理 ----

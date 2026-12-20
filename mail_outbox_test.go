@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -198,6 +199,9 @@ func TestOutboxOfflineQueueAndAutoFlushOnSync(t *testing.T) {
 	after, _ := store.GetMessageSummary(msgID)
 	if !after.IsRead || !after.LocalStarred || strings.Join(after.Categories, ",") != "重要,待办" {
 		t.Fatalf("同步后本地最新状态不得被服务器旧状态覆盖：%+v", after)
+	}
+	if unread := store.GetInboxUnreadCount(); unread != 0 {
+		t.Fatalf("Graph 同步恢复待同步已读状态并补写后未读数应为 0，实际：%d", unread)
 	}
 	if pending, _ := store.ListAllPendingStatusWrites(acc.ID); len(pending) != 0 {
 		t.Fatalf("联网同步后待同步队列应全部清空，实际：%+v", pending)
@@ -495,6 +499,179 @@ func TestUpdateMessageCategoriesEASStatus8HintAndSyncLocalReadGuard(t *testing.T
 	afterOlder, _ := f2.store.GetMessageSummary(f2.msg.ID)
 	if !afterOlder.IsRead {
 		t.Fatalf("fetchEASOlderBatch 重同步后，本地已读状态不得被服务器旧未读覆盖：%+v", afterOlder)
+	}
+}
+
+func TestOutboxConcurrencyNoOverwriteAndMidBatchReadOnly(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var patchCalls atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := patchCalls.Add(1)
+		if n == 1 {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"r1"}`))
+	}))
+	defer srv.Close()
+
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败：%v", err)
+	}
+	defer store.Close()
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	acc := Account{ID: "acc-race", Label: "并发", Email: "me@example.test", Provider: ProviderExchangeGraph, Endpoint: srv.URL, AuthMode: "oauth", ReadOnlyMode: false}
+	_ = store.UpsertAccount(acc)
+	_ = creds.SaveAccountSecret(acc.ID, AccountSecret{AuthMode: "oauth", AccessToken: "tok"})
+	folder := Folder{ID: "fld-race", AccountID: acc.ID, RemoteID: "inbox", DisplayName: "收件箱", FolderType: "inbox", UnreadCount: 2}
+	_ = store.UpsertFolders([]Folder{folder})
+	_ = store.UpsertMessageSummaries([]MessageSummary{
+		{ID: "mr-1", AccountID: acc.ID, FolderID: folder.ID, RemoteID: "r1", Subject: "s1", IsRead: false},
+		{ID: "mr-2", AccountID: acc.ID, FolderID: folder.ID, RemoteID: "r2", Subject: "s2", IsRead: false},
+	})
+	nowMs := time.Now().UnixMilli()
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, "mr-1", outboxFieldRead, encodeOutboxBool(true), "offline", nowMs)
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, "mr-2", outboxFieldRead, encodeOutboxBool(true), "offline", nowMs)
+
+	svc := &MailService{store: store, creds: creds, graphClient: newGraphClient(srv.Client())}
+
+	// 启动后台消费第 1 条并阻塞在服务端，期间并发开启只读锁并尝试反向修改 mr-1
+	done := make(chan int, 1)
+	go func() {
+		done <- svc.flushPendingStatusWrites(context.Background(), acc.ID)
+	}()
+	<-started
+
+	// 中途开启只读保护锁：应立即清空队列并阻止 mr-2 发出远端请求
+	if _, err := svc.UpdateAccountProfile(UpdateAccountProfileInput{AccountID: acc.ID, Label: "并发", ReadOnlyMode: true}); err != nil {
+		t.Fatalf("中途开启只读锁失败：%v", err)
+	}
+	// 同时在 mr-1 远端返回前排队反向修改（因锁保护会等旧请求返回后按用户最新操作落库）
+	userDone := make(chan error, 1)
+	go func() {
+		userDone <- svc.SetMessageRead(context.Background(), "mr-1", false)
+	}()
+
+	close(release)
+	<-done
+	if err := <-userDone; err != nil {
+		t.Fatalf("只读模式下反向修改本地不应报错：%v", err)
+	}
+
+	if m1, _ := store.GetMessageSummary("mr-1"); m1.IsRead {
+		t.Fatalf("用户最新操作 false 不得被在途旧 flush 结果覆盖为 true：%+v", m1)
+	}
+	if patchCalls.Load() != 1 {
+		t.Fatalf("中途开启只读锁后 mr-2 不得再发出远端请求，实际调用次数：%d", patchCalls.Load())
+	}
+	if pending, _ := store.ListAllPendingStatusWrites(acc.ID); len(pending) != 0 {
+		t.Fatalf("只读模式下队列应保持为空：%+v", pending)
+	}
+}
+
+func TestOutboxErrorClassificationSanitizeAndBackoffWindow(t *testing.T) {
+	// 1. 精确状态码匹配：trace/request ID 含 401/403 的临时错误仍应可重试
+	for _, msg := range []string{
+		"gateway error request_id=940132",
+		"temporary upstream code=50403",
+	} {
+		if !isRetryableStatusWriteError(errors.New(msg)) {
+			t.Fatalf("临时错误不应被裸数字 401/403 误判为不可重试：%s", msg)
+		}
+	}
+	if isRetryableStatusWriteError(context.Canceled) {
+		t.Fatalf("context.Canceled 不应计为可重试故障")
+	}
+	if isRetryableStatusWriteError(errors.New("HTTP 403 forbidden")) {
+		t.Fatalf("HTTP 403 应为不可重试错误")
+	}
+
+	// 2. 错误脱敏：剥离 URL query 参数与换行符
+	raw := errors.New("POST https://mail.example.test/Microsoft-Server-ActiveSync?Cmd=Sync&User=alice%40example.test&DeviceId=DEV123\nfailed")
+	cleaned := sanitizeOutboxError(raw)
+	if strings.Contains(cleaned, "alice") || strings.Contains(cleaned, "DEV123") || strings.Contains(cleaned, "\n") {
+		t.Fatalf("错误脱敏不完整：%q", cleaned)
+	}
+
+	// 3. 验证未到期不重试 & resolveValidSecret 失败推进退避不形成 IPC 风暴
+	store, _ := openMailStore(t.TempDir())
+	defer store.Close()
+	acc := Account{ID: "acc-sec-bo", Label: "凭据退避", Email: "me@example.test", Provider: ProviderExchangeGraph, Endpoint: "https://graph.example.test", AuthMode: "oauth"}
+	_ = store.UpsertAccount(acc)
+	folder := Folder{ID: "fld-sec", AccountID: acc.ID, RemoteID: "inbox", DisplayName: "收件箱", FolderType: "inbox"}
+	_ = store.UpsertFolders([]Folder{folder})
+	_ = store.UpsertMessageSummaries([]MessageSummary{{ID: "ms-1", AccountID: acc.ID, FolderID: folder.ID, RemoteID: "r1", Subject: "s1"}})
+
+	curTime := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, "ms-1", outboxFieldRead, encodeOutboxBool(true), "init", curTime.UnixMilli())
+
+	// 不存入钥匙串凭据，触发 resolveValidSecret 失败
+	svc := &MailService{
+		store:       store,
+		creds:       newCredentialStoreWithBackend(newMemorySecretBackend()),
+		outboxNowFn: func() time.Time { return curTime },
+	}
+	svc.flushPendingStatusWrites(context.Background(), acc.ID)
+	items, _ := store.ListAllPendingStatusWrites(acc.ID)
+	if len(items) != 1 || items[0].Attempts != 1 || items[0].NextRetryAt <= curTime.UnixMilli() {
+		t.Fatalf("resolveValidSecret 失败应递增 attempts 并推进 next_retry_at 退避：%+v", items)
+	}
+	if store.HasDuePendingStatusWrites(curTime.UnixMilli()) {
+		t.Fatalf("退避未到期前 HasDuePendingStatusWrites 应返回 false")
+	}
+}
+
+func TestOutboxIMAPOnlineMergeCaseFoldAndIdleProtection(t *testing.T) {
+	svc, imapSrv, smtpSrv := newIMAPTestService(t, imapTestCaps())
+	imapSrv.append(t, "INBOX", "From: peer@example.test\nTo: me@example.test\nSubject: 分类合并\nMessage-ID: <cat-case-1@example.test>\n\nbody\n", imap.Flag("CatA"))
+	acc := connectIMAPTestAccount(t, svc, imapSrv, smtpSrv)
+	ctx := context.Background()
+	store, _ := svc.ensureStore()
+
+	msgs, _ := svc.ListMessages(MessageListQuery{AccountID: acc.ID, View: "inbox"})
+	msgID := msgs[0].ID
+
+	// 1. 大小写回滚语义：CatA -> CatB -> cata，cata 不得被旧 Removed 中的 CatA 误删
+	nowMs := time.Now().UnixMilli()
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, msgID, outboxFieldCategories, encodeOutboxCategories([]string{"CatB"}, []string{"CatA"}), "offline", nowMs)
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, msgID, outboxFieldCategories, encodeOutboxCategories([]string{"cata"}, []string{"CatB"}), "offline", nowMs)
+	mergedItems, _ := store.ListAllPendingStatusWrites(acc.ID)
+	mergedPayload, _ := decodeOutboxCategories(mergedItems[0].PayloadJSON)
+	for _, r := range mergedPayload.Removed {
+		if strings.EqualFold(r, "CatA") {
+			t.Fatalf("大小写回滚到 cata 后 Removed 不应保留 CatA：%+v", mergedPayload)
+		}
+	}
+
+	// 2. 在线调用 UpdateMessageCategories 应使用合并后的 Removed 集合移除旧标签并清空队列
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, msgID, outboxFieldCategories, encodeOutboxCategories([]string{"CatB"}, []string{"CatA"}), "offline", nowMs)
+	if _, err := svc.UpdateMessageCategories(ctx, msgID, []string{"CatC"}); err != nil {
+		t.Fatalf("在线 UpdateMessageCategories 失败：%v", err)
+	}
+	if left, _ := store.ListAllPendingStatusWrites(acc.ID); len(left) != 0 {
+		t.Fatalf("在线成功完成分类修改后队列应已清空：%+v", left)
+	}
+	gotSrv := imapTestServerMessages(t, imapSrv, "INBOX")["<cat-case-1@example.test>"]
+	if len(gotSrv.Categories) != 1 || !strings.EqualFold(gotSrv.Categories[0], "CatC") {
+		t.Fatalf("在线补写应精准仅保留 CatC（移除历史 CatA 与 CatB），实际：%v", gotSrv.Categories)
+	}
+
+	// 3. IMAP IDLE 回调应保护待同步状态并自动补写
+	_ = store.MarkLocalRead(msgID, true)
+	_, _ = store.UpsertPendingStatusWrite(acc.ID, msgID, outboxFieldRead, encodeOutboxBool(true), "offline", nowMs)
+	svc.syncIMAPInboxFromIdle(ctx, acc.ID)
+	if after, _ := store.GetMessageSummary(msgID); !after.IsRead {
+		t.Fatalf("IMAP IDLE 同步不得覆盖待同步的本地已读状态")
+	}
+	if !imapTestServerMessages(t, imapSrv, "INBOX")["<cat-case-1@example.test>"].IsRead {
+		t.Fatalf("IMAP IDLE 后应自动补写已读状态到服务器")
 	}
 }
 
