@@ -17,6 +17,8 @@ export interface AIConfig {
   decisionKeySource?: string;
   /** 生效的密钥环境变量名（只读派生，不落盘） */
   decisionEnvVar?: string;
+  /** 环境变量配置异常警示（只读派生，不落盘） */
+  decisionEnvWarning?: string;
   /** 预设清单（只读派生，不落盘） */
   decisionPresets?: AIDecisionPreset[];
   llmEndpoint: string;
@@ -1033,6 +1035,7 @@ export const MailService = {
   /**
    * SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。
    * 环境变量预填态下仅保存用户显式变更的字段，不把环境变量的临时地址/模型/Key 污染写入 SQLite 或钥匙串。
+   * 注意：若 ClearDecisionKey 为 true 且当前仍符合原生 TYPESAFE_API_KEY 注入条件，清空钥匙串后会自动回落至环境变量 Key。
    */
   saveAIConfig: bind<[SaveAIConfigInput], AIConfig>("MailService.SaveAIConfig", (input: SaveAIConfigInput) => [input]),
   /** SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。 */

@@ -12,7 +12,14 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { AIConfig, AIDecisionPreset, AITestResult, AIUnavailableState, mailClient } from '../services/mailClient';
+import {
+  AIConfig,
+  AIDecisionPreset,
+  AITestResult,
+  AIUnavailableState,
+  DEFAULT_DECISION_PRESETS,
+  mailClient,
+} from '../services/mailClient';
 import { AIUnavailableHint } from './AIUnavailableHint';
 
 interface AISettingsPanelProps {
@@ -63,38 +70,41 @@ const LLM_PRESETS: LLMPreset[] = [
   },
 ];
 
-const FALLBACK_DECISION_PRESETS: AIDecisionPreset[] = [
-  {
-    id: 'typesafe',
-    label: 'TypeSafe 官方',
-    endpoint: 'https://api.typesafe.ai/v1/systemone',
-    model: 'jev-latest',
-    envVar: 'TYPESAFE_API_KEY',
-    isPublic: true,
-    hint: 'TypeSafe 官方 Jev 决策模型：使用公网服务需关闭上方「仅限本机与公司内网」开关，填写 API Key 或设置环境变量 TYPESAFE_API_KEY 后保存生效',
-  },
-  {
-    id: 'local',
-    label: '本机 / 内网服务',
-    endpoint: 'http://127.0.0.1:8000/v1/systemone',
-    model: 'decision-model',
-    envVar: '',
-    isPublic: false,
-    hint: '连接本机 OpenJev 或企业内网 /v1/systemone 网关，无需 API Key，数据不出本机/内网',
-  },
-];
-
 // 仅用于前端展示提示与预设联动；真正的内网硬隔离始终由后端 validateAIEndpointGuardrail 执行。
+function isPrivateIPv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : NaN));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = nums;
+  return (
+    a === 127 ||
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 169 && b === 254)
+  );
+}
+
 function isLikelyLocalOrPrivateEndpoint(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
   try {
-    const u = new URL(raw.trim());
-    const h = u.hostname.toLowerCase();
-    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
-    if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.corp') || h.endsWith('.example')) return true;
-    if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+    const u = new URL(trimmed);
+    const h = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (!h) return false;
+    if (h === 'localhost' || h === '::1') return true;
+    if (isPrivateIPv4(h)) return true;
+    // IPv4-mapped IPv6（如 ::ffff:127.0.0.1 或 ::ffff:7f00:1）
+    const mapped = h.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    if (mapped && isPrivateIPv4(mapped[1])) return true;
+    // IPv6 ULA（fc00::/7）与链路本地（fe80::/10）
+    if (h.includes(':') && (/^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h))) return true;
+    // 无点号单标签内网主机名，以及常见的本机/内网后缀
+    if (!h.includes('.') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.corp')) return true;
     return false;
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -198,7 +208,11 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
       }
       return true;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '保存配置失败，请检查填写内容');
+      const msg = err instanceof Error ? err.message : '保存配置失败，请检查填写内容';
+      setErrorMsg(msg);
+      if (!silent) {
+        onToast(msg);
+      }
       return false;
     } finally {
       setSaving(false);
@@ -223,34 +237,43 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
     }
   };
 
-  const applyPreset = (preset: LLMPreset) => {
-    setCfg({
-      ...cfg,
-      llmEndpoint: preset.endpoint,
-      llmModel: preset.model,
-      intranetOnly: preset.intranetOnly,
-    });
-    setPresetHint(preset.hint);
-    setErrorMsg(null);
-  };
-
   const decisionPresets =
-    cfg.decisionPresets && cfg.decisionPresets.length > 0 ? cfg.decisionPresets : FALLBACK_DECISION_PRESETS;
+    cfg.decisionPresets && cfg.decisionPresets.length > 0 ? cfg.decisionPresets : DEFAULT_DECISION_PRESETS;
   const activeDecisionPreset = decisionPresets.find((p) => p.id === cfg.decisionProvider);
   const isDecisionEnvManaged = cfg.decisionConfigSource === 'env';
   const isDecisionPublicEndpoint = activeDecisionPreset
     ? activeDecisionPreset.isPublic
     : !isLikelyLocalOrPrivateEndpoint(cfg.decisionEndpoint);
+  const showDecisionEnvKeyHint =
+    cfg.decisionKeySource === 'env' &&
+    (cfg.decisionEnvVar !== 'TYPESAFE_API_KEY' || cfg.decisionProvider === 'typesafe');
+
+  const applyPreset = (preset: LLMPreset) => {
+    let nextIntranetOnly = preset.intranetOnly;
+    let hint = preset.hint;
+    if (preset.intranetOnly && isDecisionPublicEndpoint && !cfg.intranetOnly) {
+      nextIntranetOnly = false;
+      hint = `${preset.hint}（检测到下方「邮件智能分类服务」仍使用公网地址，已保留「仅限本机与公司内网」为关闭）`;
+    }
+    setCfg({
+      ...cfg,
+      llmEndpoint: preset.endpoint,
+      llmModel: preset.model,
+      intranetOnly: nextIntranetOnly,
+    });
+    setPresetHint(hint);
+    setErrorMsg(null);
+  };
 
   const applyDecisionPreset = (preset: AIDecisionPreset) => {
     let nextIntranetOnly = cfg.intranetOnly;
     let hint = preset.hint;
     if (preset.isPublic) {
       nextIntranetOnly = false;
-      hint = `${preset.hint}（已为你切换上方「仅限本机与公司内网」为关闭，点击保存后生效）`;
+      hint = `已填入 ${preset.label} 并为你关闭上方「仅限本机与公司内网」，填写 API Key${preset.envVar ? `（或设置环境变量 ${preset.envVar}）` : ''}后点击保存生效`;
     } else if (isLikelyLocalOrPrivateEndpoint(cfg.llmEndpoint)) {
       nextIntranetOnly = true;
-    } else {
+    } else if (!cfg.intranetOnly) {
       hint = `${preset.hint}（检测到上方「阅读摘要与写信助手」仍使用公网地址，已保留「仅限本机与公司内网」为关闭）`;
     }
     setCfg({
@@ -468,6 +491,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
         <div className="flex items-start justify-between gap-3">
           <button
             type="button"
+            aria-expanded={classifierExpanded}
             onClick={() => setClassifierExpanded((v) => !v)}
             className="flex flex-1 items-start gap-2 text-left"
           >
@@ -552,6 +576,13 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
                   </p>
                 </div>
 
+                {cfg.decisionEnvWarning && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-50/80 px-3 py-2 text-[11.5px] text-amber-800">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <span className="leading-relaxed">{cfg.decisionEnvWarning}</span>
+                  </div>
+                )}
+
                 {(!cfg.enabled || (isDecisionPublicEndpoint && cfg.intranetOnly)) && (
                   <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-50/80 px-3 py-2 text-[11.5px] text-amber-800">
                     <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
@@ -600,7 +631,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
                 <label className="block">
                   <span className="mb-1 block text-[11px] font-medium text-zinc-600">
                     API Key（
-                    {cfg.decisionKeySource === 'env'
+                    {showDecisionEnvKeyHint
                       ? `已由环境变量 ${cfg.decisionEnvVar || 'API Key'} 提供`
                       : cfg.decisionHasKey
                         ? '已存钥匙串'
@@ -612,7 +643,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
                     value={decisionApiKey}
                     onChange={(e) => setDecisionApiKey(e.target.value)}
                     placeholder={
-                      cfg.decisionKeySource === 'env'
+                      showDecisionEnvKeyHint
                         ? `留空即可直接使用环境变量 ${cfg.decisionEnvVar || 'API Key'}，填写则覆盖存入钥匙串`
                         : cfg.decisionHasKey
                           ? '••••••••（留空保持不变）'
@@ -624,6 +655,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
 
                 <button
                   type="button"
+                  aria-expanded={decisionCustomExpanded}
                   onClick={() => setDecisionCustomExpanded((v) => !v)}
                   className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800"
                 >
@@ -644,9 +676,10 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
                       </span>
                       <input
                         value={cfg.decisionEndpoint}
-                        onChange={(e) =>
-                          setCfg({ ...cfg, decisionProvider: '', decisionEndpoint: e.target.value })
-                        }
+                        onChange={(e) => {
+                          setCfg({ ...cfg, decisionProvider: '', decisionEndpoint: e.target.value });
+                          setDecisionPresetHint(null);
+                        }}
                         placeholder="http://127.0.0.1:8000/v1/systemone"
                         className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
                       />
@@ -655,9 +688,10 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
                       <span className="mb-1 block text-[11px] font-medium text-zinc-600">模型名称</span>
                       <input
                         value={cfg.decisionModel}
-                        onChange={(e) =>
-                          setCfg({ ...cfg, decisionProvider: '', decisionModel: e.target.value })
-                        }
+                        onChange={(e) => {
+                          setCfg({ ...cfg, decisionProvider: '', decisionModel: e.target.value });
+                          setDecisionPresetHint(null);
+                        }}
                         placeholder="decision-model"
                         className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
                       />

@@ -152,6 +152,27 @@ const EMPTY_CACHE_STATS: CacheStats = {
   defaultMaxBodyCacheMB: 200,
 };
 
+export const DEFAULT_DECISION_PRESETS: AIDecisionPreset[] = [
+  {
+    id: 'typesafe',
+    label: 'TypeSafe 官方',
+    endpoint: 'https://api.typesafe.ai/v1/systemone',
+    model: 'jev-latest',
+    envVar: 'TYPESAFE_API_KEY',
+    isPublic: true,
+    hint: 'TypeSafe 官方 Jev 决策模型，需填写 API Key 或设置环境变量 TYPESAFE_API_KEY',
+  },
+  {
+    id: 'local',
+    label: '本机 / 内网服务',
+    endpoint: 'http://127.0.0.1:8000/v1/systemone',
+    model: 'decision-model',
+    envVar: '',
+    isPublic: false,
+    hint: '连接本机 OpenJev 或企业内网 /v1/systemone 网关，无需 API Key，数据不出本机/内网',
+  },
+];
+
 export const mailClient = {
   async listAccounts(): Promise<Account[]> {
     if (!isMyGo()) return [];
@@ -398,32 +419,13 @@ export const mailClient = {
     if (!isMyGo()) {
       return {
         enabled: false,
-        decisionProvider: 'local',
+        decisionProvider: '',
         decisionEndpoint: 'http://127.0.0.1:8000/v1/systemone',
         decisionModel: 'decision-model',
         decisionHasKey: false,
         decisionConfigSource: 'default',
         decisionKeySource: 'none',
-        decisionPresets: [
-          {
-            id: 'typesafe',
-            label: 'TypeSafe 官方',
-            endpoint: 'https://api.typesafe.ai/v1/systemone',
-            model: 'jev-latest',
-            envVar: 'TYPESAFE_API_KEY',
-            isPublic: true,
-            hint: 'TypeSafe 官方 Jev 决策模型：使用公网服务需关闭上方「仅限本机与公司内网」开关，填写 API Key 或设置环境变量 TYPESAFE_API_KEY 后保存生效',
-          },
-          {
-            id: 'local',
-            label: '本机 / 内网服务',
-            endpoint: 'http://127.0.0.1:8000/v1/systemone',
-            model: 'decision-model',
-            envVar: '',
-            isPublic: false,
-            hint: '连接本机 OpenJev 或企业内网 /v1/systemone 网关，无需 API Key，数据不出本机/内网',
-          },
-        ],
+        decisionPresets: DEFAULT_DECISION_PRESETS,
         llmEndpoint: 'http://127.0.0.1:11434/v1/chat/completions',
         llmModel: 'deepseek-chat',
         llmHasKey: false,

@@ -1359,26 +1359,56 @@ ON CONFLICT(email) DO UPDATE SET
 
 // ---- 双层 AI 配置与邮件 AI 元数据持久化 ----
 
-// GetAIConfigWithStatus 读取持久化 AI 配置并返回 SQLite 中是否已存在显式保存记录。
-func (s *MailStore) GetAIConfigWithStatus() (AIConfig, bool) {
+// storedAIConfigRecord 是持久化到 app_meta.ai_config_json 的内部包装结构体，
+// 额外记录用户是否显式保存过决策模型配置（不暴露给前端契约）。
+type storedAIConfigRecord struct {
+	AIConfig
+	DecisionExplicit bool `json:"decisionExplicit,omitempty"`
+}
+
+func inferDecisionExplicit(cfg AIConfig) bool {
+	if strings.TrimSpace(cfg.DecisionProvider) != "" {
+		return true
+	}
+	if ep := strings.TrimSpace(cfg.DecisionEndpoint); ep != "" && ep != defaultAIDecisionEndpoint {
+		return true
+	}
+	if model := strings.TrimSpace(cfg.DecisionModel); model != "" && model != defaultAIDecisionModel {
+		return true
+	}
+	return false
+}
+
+// GetAIConfigWithMeta 读取持久化 AI 配置，并返回是否存在显式保存记录以及决策配置是否由用户显式保存。
+func (s *MailStore) GetAIConfigWithMeta() (AIConfig, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cfg := defaultAIConfig()
+	rec := storedAIConfigRecord{AIConfig: defaultAIConfig()}
 	hasSaved := false
+	decisionExplicit := false
 	var raw string
 	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'ai_config_json'`).Scan(&raw); err == nil && strings.TrimSpace(raw) != "" {
-		_ = json.Unmarshal([]byte(raw), &cfg)
+		_ = json.Unmarshal([]byte(raw), &rec)
 		hasSaved = true
+		// 兼容历史记录：旧版没有 decisionExplicit 字段时，若决策字段偏离默认占位值仍视为显式配置
+		decisionExplicit = rec.DecisionExplicit || inferDecisionExplicit(rec.AIConfig)
 	}
-	return normalizeAIConfig(cfg), hasSaved
+	return normalizeAIConfig(rec.AIConfig), hasSaved, decisionExplicit
+}
+
+// GetAIConfigWithStatus 读取持久化 AI 配置并返回 SQLite 中是否已存在显式保存记录。
+func (s *MailStore) GetAIConfigWithStatus() (AIConfig, bool) {
+	cfg, hasSaved, _ := s.GetAIConfigWithMeta()
+	return cfg, hasSaved
 }
 
 func (s *MailStore) GetAIConfig() AIConfig {
-	cfg, _ := s.GetAIConfigWithStatus()
+	cfg, _, _ := s.GetAIConfigWithMeta()
 	return cfg
 }
 
-func (s *MailStore) SaveAIConfig(cfg AIConfig) (AIConfig, error) {
+// SaveAIConfigWithMeta 将配置与决策显式保存标记一并落盘，并清零全部只读派生字段。
+func (s *MailStore) SaveAIConfigWithMeta(cfg AIConfig, decisionExplicit bool) (AIConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	clean := normalizeAIConfig(cfg)
@@ -1387,8 +1417,13 @@ func (s *MailStore) SaveAIConfig(cfg AIConfig) (AIConfig, error) {
 	clean.DecisionConfigSource = ""
 	clean.DecisionKeySource = ""
 	clean.DecisionEnvVar = ""
+	clean.DecisionEnvWarning = ""
 	clean.DecisionPresets = nil
-	raw, err := json.Marshal(clean)
+	rec := storedAIConfigRecord{
+		AIConfig:         clean,
+		DecisionExplicit: decisionExplicit,
+	}
+	raw, err := json.Marshal(rec)
 	if err != nil {
 		return AIConfig{}, err
 	}
@@ -1396,6 +1431,10 @@ func (s *MailStore) SaveAIConfig(cfg AIConfig) (AIConfig, error) {
 		return AIConfig{}, err
 	}
 	return clean, nil
+}
+
+func (s *MailStore) SaveAIConfig(cfg AIConfig) (AIConfig, error) {
+	return s.SaveAIConfigWithMeta(cfg, inferDecisionExplicit(cfg))
 }
 
 func (s *MailStore) UpsertMessageAIMeta(meta MessageAIMeta) error {

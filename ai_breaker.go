@@ -434,9 +434,9 @@ func stateFromBreaker(scope AIUnavailableScope, snap BreakerSnapshot, now time.T
 	return st
 }
 
-// currentAIConfig 读取合并环境变量预填后的当前 AI 配置；读不到时返回默认配置（仅用于熔断状态判定，不影响真实请求）。
+// currentAIConfig 读取合并环境变量预填后的当前决策配置（热路径尽量不读取钥匙串，也不读取无关的 LLM Key）。
 func (s *MailService) currentAIConfig() AIConfig {
-	cfg, err := s.GetAIConfig()
+	cfg, _, err := s.resolveDecisionAIConfig(false)
 	if err != nil {
 		return defaultAIConfig()
 	}

@@ -1313,7 +1313,262 @@ func TestDecisionEnvIgnoresUnconfiguredThirdPartyVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取 AI 配置失败：%v", err)
 	}
-	if cfg.DecisionProvider != "local" || cfg.DecisionEndpoint != defaultAIDecisionEndpoint || cfg.DecisionConfigSource != "default" || cfg.DecisionHasKey {
+	if cfg.DecisionProvider != "" || cfg.DecisionEndpoint != defaultAIDecisionEndpoint || cfg.DecisionConfigSource != "default" || cfg.DecisionHasKey {
 		t.Fatalf("未内置的第三方环境变量不应影响配置：%+v", cfg)
+	}
+}
+
+type countingSecretBackend struct {
+	inner  *memorySecretBackend
+	counts map[string]int
+}
+
+func newCountingSecretBackend() *countingSecretBackend {
+	return &countingSecretBackend{
+		inner:  newMemorySecretBackend(),
+		counts: make(map[string]int),
+	}
+}
+
+func (c *countingSecretBackend) Get(key string) ([]byte, error) {
+	c.counts[key]++
+	return c.inner.Get(key)
+}
+
+func (c *countingSecretBackend) Set(key string, val []byte) error {
+	return c.inner.Set(key, val)
+}
+
+func (c *countingSecretBackend) Delete(key string) error {
+	return c.inner.Delete(key)
+}
+
+func TestDecisionEnvFirstSavePreservesTypesafeAndGuardrail(t *testing.T) {
+	clearDecisionEnv(t)
+	t.Setenv(envTypesafeAPIKey, "ts-first-save-key")
+	svc, store, backend := newTestAIService(t, nil)
+
+	prefill, err := svc.GetAIConfig()
+	if err != nil {
+		t.Fatalf("读取预填配置失败：%v", err)
+	}
+
+	// 1. 空库 + TYPESAFE_API_KEY + 保持 IntranetOnly=true 开启 AI：必须被硬拦截且不落盘
+	if _, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           true,
+		DecisionProvider:  prefill.DecisionProvider,
+		DecisionEndpoint:  prefill.DecisionEndpoint,
+		DecisionModel:     prefill.DecisionModel,
+		LLMEndpoint:       prefill.LLMEndpoint,
+		LLMModel:          prefill.LLMModel,
+		IntranetOnly:      true,
+		ReplyTone:         prefill.ReplyTone,
+		FollowUpHours:     prefill.FollowUpHours,
+		AutoAnalyzeOnSync: true,
+	}); err == nil {
+		t.Fatalf("空库仅设 TYPESAFE_API_KEY 且保持内网隔离时开启 AI 必须被拦截")
+	}
+	if _, hasSaved, explicit := store.GetAIConfigWithMeta(); hasSaved || explicit {
+		t.Fatalf("被拦截的首次保存不应落盘：hasSaved=%v explicit=%v", hasSaved, explicit)
+	}
+
+	// 2. 用户显式关闭 IntranetOnly 并开启 AI：保存后仍应保留 TypeSafe 预填与环境变量 Key 来源
+	saved, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           true,
+		DecisionProvider:  prefill.DecisionProvider,
+		DecisionEndpoint:  prefill.DecisionEndpoint,
+		DecisionModel:     prefill.DecisionModel,
+		LLMEndpoint:       prefill.LLMEndpoint,
+		LLMModel:          prefill.LLMModel,
+		IntranetOnly:      false,
+		ReplyTone:         prefill.ReplyTone,
+		FollowUpHours:     prefill.FollowUpHours,
+		AutoAnalyzeOnSync: true,
+	})
+	if err != nil {
+		t.Fatalf("显式关闭内网隔离后首次保存失败：%v", err)
+	}
+	if !saved.Enabled || saved.IntranetOnly || saved.DecisionProvider != "typesafe" || saved.DecisionConfigSource != "env" || saved.DecisionKeySource != "env" || !saved.DecisionHasKey {
+		t.Fatalf("首次保存后仍应保留 TypeSafe 环境变量预填：%+v", saved)
+	}
+	afterGet, _ := svc.GetAIConfig()
+	if afterGet.DecisionProvider != "typesafe" || afterGet.DecisionEndpoint != typesafeDecisionEndpoint || !afterGet.DecisionHasKey {
+		t.Fatalf("重新读取配置不应退回 local：%+v", afterGet)
+	}
+	if _, gErr := backend.Get(keychainAIDecisionKey); gErr == nil {
+		t.Fatalf("环境变量 Key 不应写入钥匙串")
+	}
+
+	// 3. 撤除 TYPESAFE_API_KEY 后应恢复默认占位地址（SQLite 未被污染）
+	t.Setenv(envTypesafeAPIKey, "")
+	restored, _ := svc.GetAIConfig()
+	if restored.DecisionProvider != "" || restored.DecisionEndpoint != defaultAIDecisionEndpoint || restored.DecisionHasKey {
+		t.Fatalf("撤除环境变量后应恢复默认本机占位配置：%+v", restored)
+	}
+}
+
+func TestDecisionEnvKeyAndModelDoNotHijackCustomEndpoint(t *testing.T) {
+	clearDecisionEnv(t)
+	svc, _, _ := newTestAIService(t, nil)
+
+	// 情形 A：自定义内网地址（DecisionProvider=""）+ 仅设 AURA_DECISION_KEY，绝不改道至公网 TypeSafe
+	if _, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          true,
+		DecisionProvider: "",
+		DecisionEndpoint: "http://127.0.0.1:9100/v1/systemone",
+		DecisionModel:    "my-custom-jev",
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	}); err != nil {
+		t.Fatalf("保存自定义内网地址失败：%v", err)
+	}
+	t.Setenv(envAuraDecisionKey, "internal-only-key")
+	cfgA, _ := svc.GetAIConfig()
+	if cfgA.DecisionProvider != "" || cfgA.DecisionEndpoint != "http://127.0.0.1:9100/v1/systemone" || cfgA.DecisionModel != "my-custom-jev" || !cfgA.DecisionHasKey || cfgA.DecisionKeySource != "env" {
+		t.Fatalf("AURA_DECISION_KEY 不应改写自定义内网地址或模型：%+v", cfgA)
+	}
+
+	// 情形 B：已保存 local + 自定义端口/模型 + 仅设 AURA_DECISION_MODEL，不应重置地址为默认 8000
+	clearDecisionEnv(t)
+	if _, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          true,
+		DecisionProvider: "local",
+		DecisionEndpoint: "http://127.0.0.1:9200/v1/systemone",
+		DecisionModel:    "openjev-4b",
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	}); err != nil {
+		t.Fatalf("保存 local 自定义地址失败：%v", err)
+	}
+	t.Setenv(envAuraDecisionModel, "openjev-8b")
+	cfgB, _ := svc.GetAIConfig()
+	if cfgB.DecisionProvider != "local" || cfgB.DecisionEndpoint != "http://127.0.0.1:9200/v1/systemone" || cfgB.DecisionModel != "openjev-8b" {
+		t.Fatalf("仅设 AURA_DECISION_MODEL 不应重置自定义地址：%+v", cfgB)
+	}
+
+	// 情形 C：显式保存的自定义地址恰好等于默认占位地址，也不应被原生 TYPESAFE_API_KEY 覆盖
+	clearDecisionEnv(t)
+	if _, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          false,
+		DecisionProvider: "",
+		DecisionEndpoint: defaultAIDecisionEndpoint,
+		DecisionModel:    defaultAIDecisionModel,
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	}); err != nil {
+		t.Fatalf("保存显式默认地址失败：%v", err)
+	}
+	// 先触发一次显式标记：从非默认切回默认占位地址
+	_, _ = svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          false,
+		DecisionProvider: "local",
+		DecisionEndpoint: defaultAIDecisionEndpoint,
+		DecisionModel:    defaultAIDecisionModel,
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	})
+	t.Setenv(envTypesafeAPIKey, "ts-should-not-override")
+	cfgC, _ := svc.GetAIConfig()
+	if cfgC.DecisionProvider != "local" || cfgC.DecisionEndpoint != defaultAIDecisionEndpoint || cfgC.DecisionHasKey {
+		t.Fatalf("显式保存 local（即使等于默认地址）后不应被 TYPESAFE_API_KEY 覆盖：%+v", cfgC)
+	}
+}
+
+func TestDecisionEnvTypesafeKeySafetyAndEndpointLookup(t *testing.T) {
+	clearDecisionEnv(t)
+
+	gotAuth := ""
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"needs_action":{"type":"noul","noul":0.88}},"latency_ms":10,"model":"mock"}`))
+	}))
+	defer mockAI.Close()
+
+	svc, _, _ := newTestAIService(t, mockAI.Client())
+	_, _ = svc.SaveAIConfig(SaveAIConfigInput{Enabled: true, IntranetOnly: true, FollowUpHours: 48})
+
+	// AURA_DECISION_PROVIDER=typesafe + 自定义 AURA_DECISION_ENDPOINT + TYPESAFE_API_KEY：不得外发原生 Key
+	t.Setenv(envAuraDecisionProvider, "typesafe")
+	t.Setenv(envAuraDecisionEndpoint, mockAI.URL+"/v1/systemone")
+	t.Setenv(envTypesafeAPIKey, "ts-do-not-leak")
+	cfg, _ := svc.GetAIConfig()
+	if cfg.DecisionHasKey || cfg.DecisionKeySource != "none" {
+		t.Fatalf("自定义地址下不应自动携带原生 TYPESAFE_API_KEY：%+v", cfg)
+	}
+	res, err := svc.TestAIConnection(context.Background(), "decision")
+	if err != nil || !res.OK || gotAuth != "" {
+		t.Fatalf("自定义地址请求不应携带 TYPESAFE_API_KEY：res=%+v err=%v auth=%q", res, err, gotAuth)
+	}
+
+	// 仅设 AURA_DECISION_ENDPOINT=官方地址 + TYPESAFE_API_KEY：自动反查 typesafe 并复用原生 Key
+	clearDecisionEnv(t)
+	t.Setenv(envAuraDecisionEndpoint, typesafeDecisionEndpoint)
+	t.Setenv(envTypesafeAPIKey, "ts-official-key")
+	cfgOfficial, _ := svc.GetAIConfig()
+	if cfgOfficial.DecisionProvider != "typesafe" || !cfgOfficial.DecisionHasKey || cfgOfficial.DecisionEnvVar != envTypesafeAPIKey {
+		t.Fatalf("官方地址应反查 typesafe 并复用 TYPESAFE_API_KEY：%+v", cfgOfficial)
+	}
+
+	// 未知 AURA_DECISION_PROVIDER（无 endpoint）应给出明确警示
+	clearDecisionEnv(t)
+	t.Setenv(envAuraDecisionProvider, "unknown-provider")
+	cfgUnknown, _ := svc.GetAIConfig()
+	if cfgUnknown.DecisionEnvWarning == "" || !strings.Contains(cfgUnknown.DecisionEnvWarning, "unknown-provider") {
+		t.Fatalf("未知 AURA_DECISION_PROVIDER 应返回警示：%+v", cfgUnknown)
+	}
+}
+
+func TestDecisionEnvKeyPrecedenceAndHotPathKeychainReads(t *testing.T) {
+	clearDecisionEnv(t)
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败：%v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	backend := newCountingSecretBackend()
+	svc := &MailService{
+		store: store,
+		creds: newCredentialStoreWithBackend(backend),
+	}
+
+	// 验证优先级：AURA_DECISION_KEY > AURA_DECISION_API_KEY > TYPESAFE_API_KEY
+	t.Setenv(envTypesafeAPIKey, "key-native")
+	t.Setenv(envAuraDecisionAPIKey, "key-alias")
+	cfg1, k1, _ := svc.resolveDecisionAIConfig(true)
+	if k1 != "key-alias" || cfg1.DecisionEnvVar != envAuraDecisionAPIKey {
+		t.Fatalf("应优先使用 AURA_DECISION_API_KEY：key=%q var=%q", k1, cfg1.DecisionEnvVar)
+	}
+	t.Setenv(envAuraDecisionKey, "key-primary")
+	cfg2, k2, _ := svc.resolveDecisionAIConfig(true)
+	if k2 != "key-primary" || cfg2.DecisionEnvVar != envAuraDecisionKey {
+		t.Fatalf("应优先使用 AURA_DECISION_KEY：key=%q var=%q", k2, cfg2.DecisionEnvVar)
+	}
+
+	// 已保存 typesafe + 钥匙串有 Key 时，钥匙串优先于原生 TYPESAFE_API_KEY
+	clearDecisionEnv(t)
+	_, _ = svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          false,
+		DecisionProvider: "typesafe",
+		DecisionAPIKey:   "key-keychain",
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	})
+	t.Setenv(envTypesafeAPIKey, "key-native")
+	cfg3, k3, _ := svc.resolveDecisionAIConfig(true)
+	if k3 != "key-keychain" || cfg3.DecisionKeySource != "keychain" {
+		t.Fatalf("已保存 typesafe 且钥匙串存在 Key 时应优先钥匙串：key=%q source=%q", k3, cfg3.DecisionKeySource)
+	}
+
+	// 热路径 currentAIConfig 不应读取无关的 keychainAILLMKey，且无原生冲突时不读决策 Key
+	clearDecisionEnv(t)
+	beforeLLM := backend.counts[keychainAILLMKey]
+	beforeDecision := backend.counts[keychainAIDecisionKey]
+	_ = svc.currentAIConfig()
+	if backend.counts[keychainAILLMKey] != beforeLLM {
+		t.Fatalf("currentAIConfig 不应读取无关的 LLM Key")
+	}
+	if backend.counts[keychainAIDecisionKey] != beforeDecision {
+		t.Fatalf("无原生 TYPESAFE_API_KEY 冲突时 currentAIConfig 不应读取钥匙串")
 	}
 }
