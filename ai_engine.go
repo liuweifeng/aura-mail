@@ -339,8 +339,9 @@ func resolveDecisionEnvConfig(stored AIConfig, decisionExplicit, hasKeychainKey 
 			res.envKey = nativeTypesafeKey
 			res.envVar = envTypesafeAPIKey
 			res.keySource = "env"
-		} else if envProvider != "" && envProvider != base.DecisionProvider {
-			// 环境变量切换为不同预设且未提供新 Key 时，不复用旧预设保存在钥匙串中的 Key，避免凭据跨服务错发
+		} else if (envProvider != "" && envProvider != base.DecisionProvider) ||
+			(envEndpoint != "" && !strings.EqualFold(strings.TrimSpace(envEndpoint), strings.TrimSpace(base.DecisionEndpoint))) {
+			// 环境变量切换为不同预设或不同端点且未提供新 Key 时，不复用旧服务保存在钥匙串中的 Key，避免凭据跨服务错发
 			res.keySource = "none"
 		}
 

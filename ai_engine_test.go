@@ -1585,6 +1585,14 @@ func TestDecisionEnvKeyPrecedenceAndHotPathKeychainReads(t *testing.T) {
 	if k4 != "" || cfg4.DecisionHasKey || cfg4.DecisionKeySource != "none" || cfg4.DecisionProvider != "local" {
 		t.Fatalf("切换为不同预设时不应复用原预设钥匙串 Key：cfg=%+v key=%q", cfg4, k4)
 	}
+
+	// 仅通过 AURA_DECISION_ENDPOINT 切换至另一端点（无 env Key）时同样不得复用旧钥匙串 Key
+	clearDecisionEnv(t)
+	t.Setenv(envAuraDecisionEndpoint, "https://other.example.test/v1/systemone")
+	cfg5, k5, _ := svc.resolveDecisionAIConfig(true)
+	if k5 != "" || cfg5.DecisionHasKey || cfg5.DecisionKeySource != "none" {
+		t.Fatalf("仅切换 AURA_DECISION_ENDPOINT 时不应复用原服务钥匙串 Key：cfg=%+v key=%q", cfg5, k5)
+	}
 }
 
 func TestDecisionEnvLegacyUpgradeAndExplicitKeyOnPreservedEnv(t *testing.T) {
@@ -1627,5 +1635,36 @@ func TestDecisionEnvLegacyUpgradeAndExplicitKeyOnPreservedEnv(t *testing.T) {
 	}
 	if saved.DecisionProvider != "typesafe" || saved.DecisionEndpoint != typesafeDecisionEndpoint || saved.DecisionKeySource != "keychain" || !saved.DecisionHasKey {
 		t.Fatalf("直接传入 DecisionAPIKey 时应保留 TypeSafe 地址并优先钥匙串 Key：%+v", saved)
+	}
+
+	// 3. 新版空库 + TYPESAFE_API_KEY 首次保存（未改动决策字段）：落盘 JSON 必须显式包含 "decisionExplicit":false，
+	// 防止二次读取误入旧版兼容分支
+	clearDecisionEnv(t)
+	t.Setenv(envTypesafeAPIKey, "ts-explicit-false-check")
+	svcFresh, storeFresh, _ := newTestAIService(t, nil)
+	pf, _ := svcFresh.GetAIConfig()
+	if _, err := svcFresh.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           true,
+		DecisionProvider:  pf.DecisionProvider,
+		DecisionEndpoint:  pf.DecisionEndpoint,
+		DecisionModel:     pf.DecisionModel,
+		LLMEndpoint:       pf.LLMEndpoint,
+		LLMModel:          pf.LLMModel,
+		IntranetOnly:      false,
+		ReplyTone:         pf.ReplyTone,
+		FollowUpHours:     pf.FollowUpHours,
+		AutoAnalyzeOnSync: true,
+	}); err != nil {
+		t.Fatalf("空库保存失败：%v", err)
+	}
+	var raw string
+	if err := storeFresh.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'ai_config_json'`).Scan(&raw); err != nil {
+		t.Fatalf("读取 app_meta 失败：%v", err)
+	}
+	if !strings.Contains(raw, `"decisionExplicit":false`) {
+		t.Fatalf("落盘 JSON 应显式写入 \"decisionExplicit\":false，实际：%s", raw)
+	}
+	if _, _, explicit := storeFresh.GetAIConfigWithMeta(); explicit {
+		t.Fatalf("二次读取不应误判为已显式保存决策配置")
 	}
 }
