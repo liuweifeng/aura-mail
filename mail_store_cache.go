@@ -701,7 +701,7 @@ func (s *MailStore) ListDrafts() ([]LocalDraft, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(`
-SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, updated_at, attachments_json
+SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, source, source_agent, updated_at, attachments_json
 FROM local_drafts ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
@@ -713,10 +713,13 @@ FROM local_drafts ORDER BY updated_at DESC`)
 		var d LocalDraft
 		var synced int
 		var attachmentsRaw string
-		if err := rows.Scan(&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.UpdatedAt, &attachmentsRaw); err != nil {
+		if err := rows.Scan(&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.Source, &d.SourceAgent, &d.UpdatedAt, &attachmentsRaw); err != nil {
 			return nil, err
 		}
 		d.SyncedToServer = synced != 0
+		if strings.TrimSpace(d.Source) == "" {
+			d.Source = "user"
+		}
 		if strings.TrimSpace(attachmentsRaw) != "" && attachmentsRaw != "[]" {
 			var atts []DraftAttachmentRef
 			if json.Unmarshal([]byte(attachmentsRaw), &atts) == nil && len(atts) > 0 {
@@ -735,14 +738,17 @@ func (s *MailStore) GetLocalDraft(draftID string) (LocalDraft, error) {
 	var synced int
 	var attachmentsRaw string
 	err := s.db.QueryRow(`
-SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, updated_at, attachments_json
+SELECT id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, source, source_agent, updated_at, attachments_json
 FROM local_drafts WHERE id = ?`, draftID).Scan(
-		&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.UpdatedAt, &attachmentsRaw,
+		&d.ID, &d.AccountID, &d.ReplyToMessageID, &d.To, &d.Cc, &d.Bcc, &d.Subject, &d.Body, &d.RemoteID, &synced, &d.Source, &d.SourceAgent, &d.UpdatedAt, &attachmentsRaw,
 	)
 	if err != nil {
 		return LocalDraft{}, err
 	}
 	d.SyncedToServer = synced != 0
+	if strings.TrimSpace(d.Source) == "" {
+		d.Source = "user"
+	}
 	if strings.TrimSpace(attachmentsRaw) != "" && attachmentsRaw != "[]" {
 		var atts []DraftAttachmentRef
 		if json.Unmarshal([]byte(attachmentsRaw), &atts) == nil && len(atts) > 0 {
@@ -764,6 +770,12 @@ func (s *MailStore) SaveDraft(d LocalDraft) (LocalDraft, error) {
 			d.RemoteID = existingRemoteID
 		}
 	}
+	d.Source = strings.TrimSpace(d.Source)
+	d.SourceAgent = strings.TrimSpace(d.SourceAgent)
+	insertSource := d.Source
+	if insertSource == "" {
+		insertSource = "user"
+	}
 	d.UpdatedAt = time.Now().UnixMilli()
 	attachmentsRaw := "[]"
 	if len(d.Attachments) > 0 {
@@ -771,10 +783,10 @@ func (s *MailStore) SaveDraft(d LocalDraft) (LocalDraft, error) {
 			attachmentsRaw = string(raw)
 		}
 	}
-	// 当本次保存未携带附件引用时，保留已有草稿的附件引用，避免自动保存静默丢弃服务器草稿的附件。
+	// 当本次保存未携带附件引用或来源信息时，保留已有记录对应字段，避免自动保存静默覆盖。
 	_, err := s.db.Exec(`
-INSERT INTO local_drafts (id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, updated_at, attachments_json)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO local_drafts (id, account_id, reply_to_message_id, to_addr, cc_addr, bcc_addr, subject, body, remote_id, synced_to_server, source, source_agent, updated_at, attachments_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
 	account_id = excluded.account_id,
 	reply_to_message_id = excluded.reply_to_message_id,
@@ -785,9 +797,20 @@ ON CONFLICT(id) DO UPDATE SET
 	body = excluded.body,
 	remote_id = excluded.remote_id,
 	synced_to_server = excluded.synced_to_server,
+	source = CASE WHEN ? != '' THEN ? ELSE local_drafts.source END,
+	source_agent = CASE WHEN ? != '' THEN ? ELSE local_drafts.source_agent END,
 	updated_at = excluded.updated_at,
 	attachments_json = CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE local_drafts.attachments_json END
-`, d.ID, d.AccountID, d.ReplyToMessageID, d.To, d.Cc, d.Bcc, d.Subject, d.Body, d.RemoteID, boolToInt(d.SyncedToServer), d.UpdatedAt, attachmentsRaw)
+`, d.ID, d.AccountID, d.ReplyToMessageID, d.To, d.Cc, d.Bcc, d.Subject, d.Body, d.RemoteID, boolToInt(d.SyncedToServer), insertSource, d.SourceAgent, d.UpdatedAt, attachmentsRaw, d.Source, d.Source, d.SourceAgent, d.SourceAgent)
+	if err == nil && d.Source == "" {
+		var savedSource, savedAgent string
+		if qErr := s.db.QueryRow(`SELECT source, source_agent FROM local_drafts WHERE id = ?`, d.ID).Scan(&savedSource, &savedAgent); qErr == nil {
+			d.Source = savedSource
+			d.SourceAgent = savedAgent
+		} else {
+			d.Source = insertSource
+		}
+	}
 	return d, err
 }
 
