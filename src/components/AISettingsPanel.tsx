@@ -12,7 +12,7 @@ import {
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
-import { AIConfig, AITestResult, AIUnavailableState, mailClient } from '../services/mailClient';
+import { AIConfig, AIDecisionPreset, AITestResult, AIUnavailableState, mailClient } from '../services/mailClient';
 import { AIUnavailableHint } from './AIUnavailableHint';
 
 interface AISettingsPanelProps {
@@ -63,6 +63,41 @@ const LLM_PRESETS: LLMPreset[] = [
   },
 ];
 
+const FALLBACK_DECISION_PRESETS: AIDecisionPreset[] = [
+  {
+    id: 'typesafe',
+    label: 'TypeSafe 官方',
+    endpoint: 'https://api.typesafe.ai/v1/systemone',
+    model: 'jev-latest',
+    envVar: 'TYPESAFE_API_KEY',
+    isPublic: true,
+    hint: 'TypeSafe 官方 Jev 决策模型：使用公网服务需关闭上方「仅限本机与公司内网」开关，填写 API Key 或设置环境变量 TYPESAFE_API_KEY 后保存生效',
+  },
+  {
+    id: 'local',
+    label: '本机 / 内网服务',
+    endpoint: 'http://127.0.0.1:8000/v1/systemone',
+    model: 'decision-model',
+    envVar: '',
+    isPublic: false,
+    hint: '连接本机 OpenJev 或企业内网 /v1/systemone 网关，无需 API Key，数据不出本机/内网',
+  },
+];
+
+// 仅用于前端展示提示与预设联动；真正的内网硬隔离始终由后端 validateAIEndpointGuardrail 执行。
+function isLikelyLocalOrPrivateEndpoint(raw: string): boolean {
+  try {
+    const u = new URL(raw.trim());
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]') return true;
+    if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.corp') || h.endsWith('.example')) return true;
+    if (/^10\./.test(h) || /^192\.168\./.test(h) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => {
   const [cfg, setCfg] = useState<AIConfig | null>(null);
   const [decisionApiKey, setDecisionApiKey] = useState('');
@@ -72,7 +107,9 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
   const [testResults, setTestResults] = useState<Record<string, AITestResult>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [presetHint, setPresetHint] = useState<string | null>(null);
+  const [decisionPresetHint, setDecisionPresetHint] = useState<string | null>(null);
   const [classifierExpanded, setClassifierExpanded] = useState(false);
+  const [decisionCustomExpanded, setDecisionCustomExpanded] = useState(false);
   const [advancedExpanded, setAdvancedExpanded] = useState(false);
   // AI 服务熔断状态：设置页给出中性提示 + 手动重试，而不是把连接失败渲染成配置错误
   const [unavailable, setUnavailable] = useState<AIUnavailableState | null>(null);
@@ -83,7 +120,16 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
     setTestResults({});
     void mailClient
       .getAIConfig()
-      .then((c) => setCfg(c))
+      .then((c) => {
+        setCfg(c);
+        if (c.decisionConfigSource === 'env' || c.decisionProvider === 'typesafe') {
+          setClassifierExpanded(true);
+        }
+        // 未匹配任何内置预设（自定义地址）时默认展开自定义输入框
+        if (!c.decisionProvider && c.decisionConfigSource !== 'env') {
+          setDecisionCustomExpanded(true);
+        }
+      })
       .catch((err) => setErrorMsg(err instanceof Error ? err.message : '加载 AI 助手配置失败'));
     void mailClient
       .getAIUnavailableState()
@@ -132,6 +178,7 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
     try {
       const saved = await mailClient.saveAIConfig({
         enabled: next.enabled,
+        decisionProvider: next.decisionProvider,
         decisionEndpoint: next.decisionEndpoint,
         decisionModel: next.decisionModel,
         decisionApiKey: decisionApiKey.trim() || undefined,
@@ -184,6 +231,37 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
       intranetOnly: preset.intranetOnly,
     });
     setPresetHint(preset.hint);
+    setErrorMsg(null);
+  };
+
+  const decisionPresets =
+    cfg.decisionPresets && cfg.decisionPresets.length > 0 ? cfg.decisionPresets : FALLBACK_DECISION_PRESETS;
+  const activeDecisionPreset = decisionPresets.find((p) => p.id === cfg.decisionProvider);
+  const isDecisionEnvManaged = cfg.decisionConfigSource === 'env';
+  const isDecisionPublicEndpoint = activeDecisionPreset
+    ? activeDecisionPreset.isPublic
+    : !isLikelyLocalOrPrivateEndpoint(cfg.decisionEndpoint);
+
+  const applyDecisionPreset = (preset: AIDecisionPreset) => {
+    let nextIntranetOnly = cfg.intranetOnly;
+    let hint = preset.hint;
+    if (preset.isPublic) {
+      nextIntranetOnly = false;
+      hint = `${preset.hint}（已为你切换上方「仅限本机与公司内网」为关闭，点击保存后生效）`;
+    } else if (isLikelyLocalOrPrivateEndpoint(cfg.llmEndpoint)) {
+      nextIntranetOnly = true;
+    } else {
+      hint = `${preset.hint}（检测到上方「阅读摘要与写信助手」仍使用公网地址，已保留「仅限本机与公司内网」为关闭）`;
+    }
+    setCfg({
+      ...cfg,
+      decisionProvider: preset.id,
+      decisionEndpoint: preset.endpoint,
+      decisionModel: preset.model,
+      intranetOnly: nextIntranetOnly,
+    });
+    setDecisionPresetHint(hint);
+    setDecisionCustomExpanded(false);
     setErrorMsg(null);
   };
 
@@ -402,9 +480,19 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
               <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-900">
                 <Cpu className="h-4 w-4 text-indigo-600" />
                 <span>邮件智能分类服务</span>
-                <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] font-medium text-zinc-500">
-                  可选 · 进阶
-                </span>
+                {isDecisionEnvManaged ? (
+                  <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700">
+                    环境变量预填
+                  </span>
+                ) : activeDecisionPreset ? (
+                  <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] font-medium text-zinc-600">
+                    {activeDecisionPreset.label}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] font-medium text-zinc-500">
+                    可选 · 进阶
+                  </span>
+                )}
               </div>
               <p className="mt-0.5 text-[11.5px] text-zinc-500">
                 快速识别「待你行动 / 系统待办 / 仅抄送 / 通知邮件」并驱动「今日聚焦」自动分拣；不配也不影响上方阅读摘要与写信功能。
@@ -429,41 +517,157 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
         </div>
 
         {classifierExpanded && (
-          <div className="mt-3 grid grid-cols-2 gap-2.5 border-t border-black/[0.05] pt-3 text-[12px]">
-            <label className="col-span-2 block">
-              <span className="mb-1 flex items-center justify-between text-[11px] font-medium text-zinc-600">
-                <span>分类服务地址</span>
-                <span className="font-normal text-zinc-400">兼容高速结构化分类接口（/v1/systemone）</span>
-              </span>
-              <input
-                value={cfg.decisionEndpoint}
-                onChange={(e) => setCfg({ ...cfg, decisionEndpoint: e.target.value })}
-                placeholder="http://127.0.0.1:8000/v1/systemone"
-                className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
-              />
-            </label>
-            <label className="block">
-              <span className="mb-1 block text-[11px] font-medium text-zinc-600">模型名称</span>
-              <input
-                value={cfg.decisionModel}
-                onChange={(e) => setCfg({ ...cfg, decisionModel: e.target.value })}
-                placeholder="decision-model"
-                className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
-              />
-            </label>
-            <label className="block">
-              <span className="mb-1 block text-[11px] font-medium text-zinc-600">
-                API Key（可选{cfg.decisionHasKey ? ' · 已存钥匙串' : ''}）
-              </span>
-              <input
-                type="password"
-                value={decisionApiKey}
-                onChange={(e) => setDecisionApiKey(e.target.value)}
-                placeholder={cfg.decisionHasKey ? '••••••••（留空保持不变）' : '本机服务可留空'}
-                className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
-              />
-            </label>
-            <div className="col-span-2">{renderTestBadge('decision')}</div>
+          <div className="mt-3 space-y-3 border-t border-black/[0.05] pt-3 text-[12px]">
+            {isDecisionEnvManaged ? (
+              <>
+                <div className="rounded-xl border border-indigo-500/15 bg-indigo-50/50 px-3 py-2.5 text-[11.5px] text-zinc-700">
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1.5">
+                    <div>
+                      <span className="text-zinc-400">当前供应商：</span>
+                      <span className="font-medium text-zinc-900">
+                        {activeDecisionPreset ? activeDecisionPreset.label : '自定义环境变量'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-zinc-400">模型名称：</span>
+                      <span className="font-mono text-[11px] text-zinc-900">{cfg.decisionModel}</span>
+                    </div>
+                    <div className="col-span-2">
+                      <span className="text-zinc-400">接口地址：</span>
+                      <span className="break-all font-mono text-[11px] text-zinc-900">{cfg.decisionEndpoint}</span>
+                    </div>
+                    <div className="col-span-2">
+                      <span className="text-zinc-400">密钥来源：</span>
+                      <span className="font-medium text-zinc-800">
+                        {cfg.decisionKeySource === 'env'
+                          ? `环境变量 ${cfg.decisionEnvVar || 'API Key'}（未写入本地数据库与钥匙串）`
+                          : cfg.decisionKeySource === 'keychain'
+                            ? '系统钥匙串'
+                            : '未检测到密钥'}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="mt-2 border-t border-indigo-500/10 pt-2 text-[11px] text-zinc-500">
+                    如需改为在设置页手动管理，请取消设置对应环境变量后重启应用。
+                  </p>
+                </div>
+
+                {(!cfg.enabled || (isDecisionPublicEndpoint && cfg.intranetOnly)) && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-500/25 bg-amber-50/80 px-3 py-2 text-[11.5px] text-amber-800">
+                    <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <span className="leading-relaxed">
+                      环境变量仅预填配置，不会自动关闭内网保护或开启 AI；请先确认上方
+                      {isDecisionPublicEndpoint && cfg.intranetOnly ? '「仅限本机与公司内网」（需关闭）' : ''}
+                      {isDecisionPublicEndpoint && cfg.intranetOnly && !cfg.enabled ? '与' : ''}
+                      {!cfg.enabled ? '「开启 AI 邮件助手」（需开启）' : ''}
+                      并保存生效。
+                    </span>
+                  </div>
+                )}
+
+                {renderTestBadge('decision')}
+              </>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-zinc-400">快速填入分类服务：</span>
+                  {decisionPresets.map((p) => {
+                    const selected = cfg.decisionProvider === p.id;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => applyDecisionPreset(p)}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                          selected
+                            ? 'border-indigo-500/40 bg-indigo-50 text-indigo-700'
+                            : 'border-black/[0.07] bg-zinc-50/90 text-zinc-700 hover:border-indigo-500/35 hover:bg-indigo-50/40 hover:text-indigo-700'
+                        }`}
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {decisionPresetHint && (
+                  <div className="flex items-center gap-1.5 rounded-lg bg-indigo-50/70 px-2.5 py-1.5 text-[11px] text-indigo-800">
+                    <HelpCircle className="h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                    <span>{decisionPresetHint}</span>
+                  </div>
+                )}
+
+                <label className="block">
+                  <span className="mb-1 block text-[11px] font-medium text-zinc-600">
+                    API Key（
+                    {cfg.decisionKeySource === 'env'
+                      ? `已由环境变量 ${cfg.decisionEnvVar || 'API Key'} 提供`
+                      : cfg.decisionHasKey
+                        ? '已存钥匙串'
+                        : '可选'}
+                    ）
+                  </span>
+                  <input
+                    type="password"
+                    value={decisionApiKey}
+                    onChange={(e) => setDecisionApiKey(e.target.value)}
+                    placeholder={
+                      cfg.decisionKeySource === 'env'
+                        ? `留空即可直接使用环境变量 ${cfg.decisionEnvVar || 'API Key'}，填写则覆盖存入钥匙串`
+                        : cfg.decisionHasKey
+                          ? '••••••••（留空保持不变）'
+                          : '本机服务可留空；TypeSafe 可填写或设 TYPESAFE_API_KEY'
+                    }
+                    className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
+                  />
+                </label>
+
+                <button
+                  type="button"
+                  onClick={() => setDecisionCustomExpanded((v) => !v)}
+                  className="flex items-center gap-1 text-[11px] font-medium text-zinc-500 transition hover:text-zinc-800"
+                >
+                  {decisionCustomExpanded ? (
+                    <ChevronDown className="h-3 w-3" />
+                  ) : (
+                    <ChevronRight className="h-3 w-3" />
+                  )}
+                  <span>自定义接口地址与模型</span>
+                </button>
+
+                {decisionCustomExpanded && (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <label className="col-span-2 block">
+                      <span className="mb-1 flex items-center justify-between text-[11px] font-medium text-zinc-600">
+                        <span>分类服务地址</span>
+                        <span className="font-normal text-zinc-400">兼容高速结构化分类接口（/v1/systemone）</span>
+                      </span>
+                      <input
+                        value={cfg.decisionEndpoint}
+                        onChange={(e) =>
+                          setCfg({ ...cfg, decisionProvider: '', decisionEndpoint: e.target.value })
+                        }
+                        placeholder="http://127.0.0.1:8000/v1/systemone"
+                        className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
+                      />
+                    </label>
+                    <label className="col-span-2 block">
+                      <span className="mb-1 block text-[11px] font-medium text-zinc-600">模型名称</span>
+                      <input
+                        value={cfg.decisionModel}
+                        onChange={(e) =>
+                          setCfg({ ...cfg, decisionProvider: '', decisionModel: e.target.value })
+                        }
+                        placeholder="decision-model"
+                        className="w-full rounded-lg border border-black/[0.08] bg-zinc-50/70 px-2.5 py-1.5 font-mono text-[11.5px] text-zinc-900 focus:border-blue-400 focus:bg-white focus:outline-none"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                {renderTestBadge('decision')}
+              </>
+            )}
           </div>
         )}
 

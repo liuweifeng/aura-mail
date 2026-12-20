@@ -10,38 +10,109 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
 
 const (
+	defaultAIDecisionPresetID = "local"
 	defaultAIDecisionEndpoint = "http://127.0.0.1:8000/v1/systemone"
 	defaultAIDecisionModel    = "decision-model"
 	defaultAILLMEndpoint      = "http://127.0.0.1:11434/v1/chat/completions"
 	defaultAILLMModel         = "deepseek-chat"
 
+	typesafeDecisionPresetID = "typesafe"
+	typesafeDecisionEndpoint = "https://api.typesafe.ai/v1/systemone"
+	typesafeDecisionModel    = "jev-latest"
+
+	envAuraDecisionProvider = "AURA_DECISION_PROVIDER"
+	envAuraDecisionEndpoint = "AURA_DECISION_ENDPOINT"
+	envAuraDecisionModel    = "AURA_DECISION_MODEL"
+	envAuraDecisionKey      = "AURA_DECISION_KEY"
+	envAuraDecisionAPIKey   = "AURA_DECISION_API_KEY"
+	envTypesafeAPIKey       = "TYPESAFE_API_KEY"
+
 	keychainAIDecisionKey = "ai:decision-api-key"
 	keychainAILLMKey      = "ai:llm-api-key"
 )
 
+// AIDecisionPreset 描述内置的 System One 决策模型供应商预设，供前端一键填入并便于后续扩展。
+type AIDecisionPreset struct {
+	ID       string `json:"id"`
+	Label    string `json:"label"`
+	Endpoint string `json:"endpoint"`
+	Model    string `json:"model"`
+	EnvVar   string `json:"envVar"`
+	IsPublic bool   `json:"isPublic"`
+	Hint     string `json:"hint"`
+}
+
+// aiDecisionPresets 为后端单一真源：当前仅内置 TypeSafe 官方与本机/内网服务，后续按需扩展切片即可。
+var aiDecisionPresets = []AIDecisionPreset{
+	{
+		ID:       typesafeDecisionPresetID,
+		Label:    "TypeSafe 官方",
+		Endpoint: typesafeDecisionEndpoint,
+		Model:    typesafeDecisionModel,
+		EnvVar:   envTypesafeAPIKey,
+		IsPublic: true,
+		Hint:     "TypeSafe 官方 Jev 决策模型：使用公网服务需关闭上方「仅限本机与公司内网」开关，填写 API Key 或设置环境变量 TYPESAFE_API_KEY 后保存生效",
+	},
+	{
+		ID:       defaultAIDecisionPresetID,
+		Label:    "本机 / 内网服务",
+		Endpoint: defaultAIDecisionEndpoint,
+		Model:    defaultAIDecisionModel,
+		EnvVar:   "",
+		IsPublic: false,
+		Hint:     "连接本机 OpenJev 或企业内网 /v1/systemone 网关，无需 API Key，数据不出本机/内网",
+	},
+}
+
+func findDecisionPreset(id string) (AIDecisionPreset, bool) {
+	target := strings.ToLower(strings.TrimSpace(id))
+	if target == "" {
+		return AIDecisionPreset{}, false
+	}
+	for _, p := range aiDecisionPresets {
+		if p.ID == target {
+			return p, true
+		}
+	}
+	return AIDecisionPreset{}, false
+}
+
+func cloneDecisionPresets() []AIDecisionPreset {
+	out := make([]AIDecisionPreset, len(aiDecisionPresets))
+	copy(out, aiDecisionPresets)
+	return out
+}
+
 // AIConfig 保存双层 AI 模型（System 1 决策模型 + System 2 大模型）与隐私护栏配置，严禁包含明文 API Key。
 type AIConfig struct {
-	Enabled           bool   `json:"enabled"`
-	DecisionEndpoint  string `json:"decisionEndpoint"`
-	DecisionModel     string `json:"decisionModel"`
-	DecisionHasKey    bool   `json:"decisionHasKey"`
-	LLMEndpoint       string `json:"llmEndpoint"`
-	LLMModel          string `json:"llmModel"`
-	LLMHasKey         bool   `json:"llmHasKey"`
-	IntranetOnly      bool   `json:"intranetOnly"`      // 纯内网硬隔离：开启时底层网络层拒绝非回环/非私网地址
-	ReplyTone         string `json:"replyTone"`         // concise | warm | formal
-	FollowUpHours     int    `json:"followUpHours"`     // 跟进雷达超期小时数（默认 48）
-	AutoAnalyzeOnSync bool   `json:"autoAnalyzeOnSync"` // 新邮件同步后自动执行 System 1 毫秒级分流
+	Enabled              bool               `json:"enabled"`
+	DecisionProvider     string             `json:"decisionProvider,omitempty"`
+	DecisionEndpoint     string             `json:"decisionEndpoint"`
+	DecisionModel        string             `json:"decisionModel"`
+	DecisionHasKey       bool               `json:"decisionHasKey"`
+	DecisionConfigSource string             `json:"decisionConfigSource,omitempty"` // env | settings | default（只读派生，不落盘）
+	DecisionKeySource    string             `json:"decisionKeySource,omitempty"`    // env | keychain | none（只读派生，不落盘）
+	DecisionEnvVar       string             `json:"decisionEnvVar,omitempty"`       // 生效的密钥环境变量名（只读派生，不落盘）
+	DecisionPresets      []AIDecisionPreset `json:"decisionPresets,omitempty"`      // 预设清单（只读派生，不落盘）
+	LLMEndpoint          string             `json:"llmEndpoint"`
+	LLMModel             string             `json:"llmModel"`
+	LLMHasKey            bool               `json:"llmHasKey"`
+	IntranetOnly         bool               `json:"intranetOnly"`      // 纯内网硬隔离：开启时底层网络层拒绝非回环/非私网地址
+	ReplyTone            string             `json:"replyTone"`         // concise | warm | formal
+	FollowUpHours        int                `json:"followUpHours"`     // 跟进雷达超期小时数（默认 48）
+	AutoAnalyzeOnSync    bool               `json:"autoAnalyzeOnSync"` // 新邮件同步后自动执行 System 1 毫秒级分流
 }
 
 // SaveAIConfigInput 用于从前端保存 AI 模型配置；非空 API Key 将加密写入 macOS 钥匙串。
 type SaveAIConfigInput struct {
 	Enabled           bool   `json:"enabled"`
+	DecisionProvider  string `json:"decisionProvider,omitempty"`
 	DecisionEndpoint  string `json:"decisionEndpoint"`
 	DecisionModel     string `json:"decisionModel"`
 	DecisionAPIKey    string `json:"decisionApiKey,omitempty"`
@@ -103,6 +174,7 @@ type MessageAIMeta struct {
 func defaultAIConfig() AIConfig {
 	return AIConfig{
 		Enabled:           false,
+		DecisionProvider:  defaultAIDecisionPresetID,
 		DecisionEndpoint:  defaultAIDecisionEndpoint,
 		DecisionModel:     defaultAIDecisionModel,
 		LLMEndpoint:       defaultAILLMEndpoint,
@@ -116,6 +188,15 @@ func defaultAIConfig() AIConfig {
 
 func normalizeAIConfig(cfg AIConfig) AIConfig {
 	def := defaultAIConfig()
+	cfg.DecisionProvider = strings.ToLower(strings.TrimSpace(cfg.DecisionProvider))
+	if preset, ok := findDecisionPreset(cfg.DecisionProvider); ok {
+		if strings.TrimSpace(cfg.DecisionEndpoint) == "" {
+			cfg.DecisionEndpoint = preset.Endpoint
+		}
+		if strings.TrimSpace(cfg.DecisionModel) == "" {
+			cfg.DecisionModel = preset.Model
+		}
+	}
 	if strings.TrimSpace(cfg.DecisionEndpoint) == "" {
 		cfg.DecisionEndpoint = def.DecisionEndpoint
 	}
@@ -137,6 +218,138 @@ func normalizeAIConfig(cfg AIConfig) AIConfig {
 		cfg.FollowUpHours = def.FollowUpHours
 	}
 	return cfg
+}
+
+type decisionEnvResolution struct {
+	cfg          AIConfig
+	configSource string // env | settings | default
+	keySource    string // env | keychain | none
+	envKey       string
+	envVar       string
+}
+
+// resolveDecisionEnvConfig 合并已保存配置与环境变量预填值（最保守策略：绝不修改 Enabled 与 IntranetOnly）。
+// 仅读取 AURA_DECISION_* 与 TYPESAFE_API_KEY，不读取未内置的第三方供应商变量。
+func resolveDecisionEnvConfig(stored AIConfig, hasSaved, hasKeychainKey bool) decisionEnvResolution {
+	base := normalizeAIConfig(stored)
+	cfg := base
+	res := decisionEnvResolution{
+		cfg:          cfg,
+		configSource: "default",
+		keySource:    "none",
+	}
+	if hasSaved {
+		res.configSource = "settings"
+	}
+	if hasKeychainKey {
+		res.keySource = "keychain"
+	}
+
+	envProvider := strings.ToLower(strings.TrimSpace(os.Getenv(envAuraDecisionProvider)))
+	envEndpoint := strings.TrimSpace(os.Getenv(envAuraDecisionEndpoint))
+	envModel := strings.TrimSpace(os.Getenv(envAuraDecisionModel))
+	envAuraKey := strings.TrimSpace(os.Getenv(envAuraDecisionKey))
+	envAuraAPIKey := strings.TrimSpace(os.Getenv(envAuraDecisionAPIKey))
+	nativeTypesafeKey := strings.TrimSpace(os.Getenv(envTypesafeAPIKey))
+
+	explicitKey := envAuraKey
+	explicitKeyVar := envAuraDecisionKey
+	if explicitKey == "" && envAuraAPIKey != "" {
+		explicitKey = envAuraAPIKey
+		explicitKeyVar = envAuraDecisionAPIKey
+	}
+
+	hasExplicitAuraEnv := envProvider != "" || envEndpoint != "" || envModel != "" || explicitKey != ""
+	if hasExplicitAuraEnv {
+		res.configSource = "env"
+
+		provider := envProvider
+		if provider == "" {
+			if explicitKey != "" && envEndpoint == "" && (!hasSaved || base.DecisionProvider == "" || base.DecisionProvider == typesafeDecisionPresetID) {
+				provider = typesafeDecisionPresetID
+			} else if envEndpoint != "" {
+				if p, ok := findDecisionPreset(base.DecisionProvider); ok && strings.EqualFold(strings.TrimSpace(p.Endpoint), envEndpoint) {
+					provider = p.ID
+				} else {
+					provider = ""
+				}
+			} else {
+				provider = base.DecisionProvider
+			}
+		}
+
+		cfg.DecisionProvider = provider
+		if preset, ok := findDecisionPreset(provider); ok {
+			cfg.DecisionEndpoint = preset.Endpoint
+			cfg.DecisionModel = preset.Model
+		}
+		if envEndpoint != "" {
+			cfg.DecisionEndpoint = envEndpoint
+		}
+		if envModel != "" {
+			cfg.DecisionModel = envModel
+		}
+		// 始终保持 Enabled 与 IntranetOnly 为用户显式保存/默认值
+		cfg.Enabled = base.Enabled
+		cfg.IntranetOnly = base.IntranetOnly
+
+		if explicitKey != "" {
+			res.envKey = explicitKey
+			res.envVar = explicitKeyVar
+			res.keySource = "env"
+		} else if provider == typesafeDecisionPresetID && nativeTypesafeKey != "" {
+			res.envKey = nativeTypesafeKey
+			res.envVar = envTypesafeAPIKey
+			res.keySource = "env"
+		}
+
+		res.cfg = normalizeAIConfig(cfg)
+		res.cfg.Enabled = base.Enabled
+		res.cfg.IntranetOnly = base.IntranetOnly
+		return res
+	}
+
+	// 未设置任何 AURA_DECISION_*，仅探测原生 TYPESAFE_API_KEY
+	if nativeTypesafeKey != "" {
+		if base.DecisionProvider == typesafeDecisionPresetID {
+			// 用户已在设置页选择 TypeSafe：保留其地址/模型，仅在钥匙串无 Key 时自动补上环境变量 Key
+			if !hasKeychainKey {
+				res.envKey = nativeTypesafeKey
+				res.envVar = envTypesafeAPIKey
+				res.keySource = "env"
+			}
+			return res
+		}
+
+		hasCustomSavedDecision := hasSaved && (
+			(base.DecisionProvider != "" && base.DecisionProvider != typesafeDecisionPresetID && base.DecisionProvider != defaultAIDecisionPresetID) ||
+				(base.DecisionProvider == defaultAIDecisionPresetID && (base.DecisionEndpoint != defaultAIDecisionEndpoint || base.DecisionModel != defaultAIDecisionModel)) ||
+				base.DecisionEndpoint != defaultAIDecisionEndpoint ||
+				base.DecisionModel != defaultAIDecisionModel ||
+				hasKeychainKey)
+		// 注意：若用户显式保存了 local 预设且未配置自定义地址，仍视为用户主动选择本机/内网，不被原生环境变量覆盖
+		if hasSaved && base.DecisionProvider == defaultAIDecisionPresetID {
+			hasCustomSavedDecision = true
+		}
+		if hasCustomSavedDecision {
+			return res
+		}
+
+		if preset, ok := findDecisionPreset(typesafeDecisionPresetID); ok {
+			cfg.DecisionProvider = preset.ID
+			cfg.DecisionEndpoint = preset.Endpoint
+			cfg.DecisionModel = preset.Model
+			cfg.Enabled = base.Enabled
+			cfg.IntranetOnly = base.IntranetOnly
+			res.cfg = cfg
+			res.configSource = "env"
+			res.envKey = nativeTypesafeKey
+			res.envVar = envTypesafeAPIKey
+			res.keySource = "env"
+		}
+	}
+
+	return res
 }
 
 // isIntranetIP 判断 IP 是否属于本机回环或私有网段（含 IPv4/IPv6 私有、链路本地）。
@@ -381,7 +594,7 @@ func (s *MailService) callSystemOne(
 		return systemOneResponse{}, 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if apiKey := s.loadAIAPIKey(keychainAIDecisionKey); apiKey != "" {
+	if apiKey := s.resolveDecisionAPIKey(); apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 
@@ -511,28 +724,70 @@ func (s *MailService) callChatCompletionsWithImages(
 
 // ---- 对前端暴露的 AI 配置与连通测试 IPC ----
 
-// GetAIConfig 返回当前的双层 AI 模型配置与隐私护栏状态（不含明文 Key）。
-func (s *MailService) GetAIConfig() (AIConfig, error) {
+// resolveEffectiveAIConfig 返回合并环境变量预填后的有效 AI 配置与当前生效的决策 API Key（绝不落盘）。
+func (s *MailService) resolveEffectiveAIConfig() (AIConfig, string, error) {
 	store, err := s.ensureStore()
 	if err != nil {
-		return defaultAIConfig(), err
+		cfg := defaultAIConfig()
+		cfg.DecisionConfigSource = "default"
+		cfg.DecisionKeySource = "none"
+		cfg.DecisionPresets = cloneDecisionPresets()
+		return cfg, "", err
 	}
-	cfg := store.GetAIConfig()
-	cfg.DecisionHasKey = s.loadAIAPIKey(keychainAIDecisionKey) != ""
-	cfg.LLMHasKey = s.loadAIAPIKey(keychainAILLMKey) != ""
-	return cfg, nil
+	stored, hasSaved := store.GetAIConfigWithStatus()
+	keychainDecisionKey := s.loadAIAPIKey(keychainAIDecisionKey)
+	keychainLLMKey := s.loadAIAPIKey(keychainAILLMKey)
+
+	resolved := resolveDecisionEnvConfig(stored, hasSaved, keychainDecisionKey != "")
+	effectiveKey := keychainDecisionKey
+	if resolved.keySource == "env" && resolved.envKey != "" {
+		effectiveKey = resolved.envKey
+	}
+
+	cfg := resolved.cfg
+	cfg.DecisionHasKey = effectiveKey != ""
+	cfg.LLMHasKey = keychainLLMKey != ""
+	cfg.DecisionConfigSource = resolved.configSource
+	cfg.DecisionKeySource = resolved.keySource
+	cfg.DecisionEnvVar = resolved.envVar
+	cfg.DecisionPresets = cloneDecisionPresets()
+	return cfg, effectiveKey, nil
+}
+
+func (s *MailService) resolveDecisionAPIKey() string {
+	_, key, err := s.resolveEffectiveAIConfig()
+	if err != nil {
+		return s.loadAIAPIKey(keychainAIDecisionKey)
+	}
+	return key
+}
+
+// GetAIConfig 返回当前的双层 AI 模型配置与隐私护栏状态（不含明文 Key）。
+func (s *MailService) GetAIConfig() (AIConfig, error) {
+	cfg, _, err := s.resolveEffectiveAIConfig()
+	return cfg, err
 }
 
 // SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。
+// 环境变量预填态下仅保存用户显式变更的字段，不把环境变量的临时地址/模型/Key 污染写入 SQLite 或钥匙串。
 func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 	store, err := s.ensureStore()
 	if err != nil {
 		return AIConfig{}, err
 	}
+	stored, hasSaved := store.GetAIConfigWithStatus()
+	keychainDecisionKey := s.loadAIAPIKey(keychainAIDecisionKey)
+	envBefore := resolveDecisionEnvConfig(stored, hasSaved, keychainDecisionKey != "")
+
+	inputProvider := strings.ToLower(strings.TrimSpace(input.DecisionProvider))
+	inputEndpoint := strings.TrimSpace(input.DecisionEndpoint)
+	inputModel := strings.TrimSpace(input.DecisionModel)
+
 	cfg := normalizeAIConfig(AIConfig{
 		Enabled:           input.Enabled,
-		DecisionEndpoint:  strings.TrimSpace(input.DecisionEndpoint),
-		DecisionModel:     strings.TrimSpace(input.DecisionModel),
+		DecisionProvider:  inputProvider,
+		DecisionEndpoint:  inputEndpoint,
+		DecisionModel:     inputModel,
 		LLMEndpoint:       strings.TrimSpace(input.LLMEndpoint),
 		LLMModel:          strings.TrimSpace(input.LLMModel),
 		IntranetOnly:      input.IntranetOnly,
@@ -540,11 +795,29 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 		FollowUpHours:     input.FollowUpHours,
 		AutoAnalyzeOnSync: input.AutoAnalyzeOnSync,
 	})
-	if cfg.Enabled {
-		if _, err := validateAIEndpointGuardrail(cfg.DecisionEndpoint, cfg.IntranetOnly); err != nil {
+
+	// 环境变量预填态下保存开关/LLM/偏好时，保留 SQLite 原有决策配置，防止临时 env 值污染持久化记录
+	if envBefore.configSource == "env" &&
+		inputProvider == envBefore.cfg.DecisionProvider &&
+		inputEndpoint == envBefore.cfg.DecisionEndpoint &&
+		inputModel == envBefore.cfg.DecisionModel {
+		cfg.DecisionProvider = stored.DecisionProvider
+		cfg.DecisionEndpoint = stored.DecisionEndpoint
+		cfg.DecisionModel = stored.DecisionModel
+	}
+
+	nextHasKeychainKey := keychainDecisionKey != ""
+	if input.ClearDecisionKey {
+		nextHasKeychainKey = false
+	} else if strings.TrimSpace(input.DecisionAPIKey) != "" {
+		nextHasKeychainKey = true
+	}
+	effectiveAfter := resolveDecisionEnvConfig(cfg, true, nextHasKeychainKey).cfg
+	if effectiveAfter.Enabled {
+		if _, err := validateAIEndpointGuardrail(effectiveAfter.DecisionEndpoint, effectiveAfter.IntranetOnly); err != nil {
 			return AIConfig{}, err
 		}
-		if _, err := validateAIEndpointGuardrail(cfg.LLMEndpoint, cfg.IntranetOnly); err != nil {
+		if _, err := validateAIEndpointGuardrail(effectiveAfter.LLMEndpoint, effectiveAfter.IntranetOnly); err != nil {
 			return AIConfig{}, err
 		}
 	}
@@ -562,16 +835,13 @@ func (s *MailService) SaveAIConfig(input SaveAIConfigInput) (AIConfig, error) {
 			return AIConfig{}, fmt.Errorf("保存「阅读与写信助手」API Key 至系统钥匙串失败：%w", err)
 		}
 	}
-	saved, err := store.SaveAIConfig(cfg)
-	if err != nil {
+	if _, err := store.SaveAIConfig(cfg); err != nil {
 		return AIConfig{}, err
 	}
 	// 用户刚改过配置（地址/模型/开关）：清空熔断与退避状态，下一次同步/手动重试立即生效
 	s.resetAIBreakers()
 	s.emitAIUnavailableState()
-	saved.DecisionHasKey = s.loadAIAPIKey(keychainAIDecisionKey) != ""
-	saved.LLMHasKey = s.loadAIAPIKey(keychainAILLMKey) != ""
-	return saved, nil
+	return s.GetAIConfig()
 }
 
 // TestAIConnection 分别测试 System 1 决策模型或 System 2 大模型的实时连通性与延迟。

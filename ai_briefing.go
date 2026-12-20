@@ -44,7 +44,7 @@ func (s *MailService) GetTodayBriefing(ctx context.Context, accountID string) (T
 	if err != nil {
 		return TodayBriefingData{}, err
 	}
-	cfg := store.GetAIConfig()
+	cfg := s.currentAIConfig()
 	inboxMsgs, err := store.ListMessages(MessageListQuery{
 		AccountID: accountID,
 		View:      "inbox",

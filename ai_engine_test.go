@@ -977,3 +977,343 @@ func TestGroupBroadcastPipelineAndForceReclassify(t *testing.T) {
 		t.Fatalf("邮件组群发通知应折叠进抄送与知悉类邮件，实际：%+v", briefing.NoiseGroups)
 	}
 }
+
+func clearDecisionEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		envAuraDecisionProvider,
+		envAuraDecisionEndpoint,
+		envAuraDecisionModel,
+		envAuraDecisionKey,
+		envAuraDecisionAPIKey,
+		envTypesafeAPIKey,
+		"OPENROUTER_API_KEY",
+		"OPENCODE_API_KEY",
+		"DIGITALOCEAN_TOKEN",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
+func newTestAIService(t *testing.T, client *http.Client) (*MailService, *MailStore, *memorySecretBackend) {
+	t.Helper()
+	store, err := openMailStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("打开测试数据库失败：%v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	backend := newMemorySecretBackend()
+	creds := newCredentialStoreWithBackend(backend)
+	svc := &MailService{
+		store:        store,
+		creds:        creds,
+		aiHTTPClient: client,
+	}
+	return svc, store, backend
+}
+
+func TestDecisionPresetsAndNormalize(t *testing.T) {
+	clearDecisionEnv(t)
+	svc, store, _ := newTestAIService(t, nil)
+
+	cfg, err := svc.GetAIConfig()
+	if err != nil {
+		t.Fatalf("读取 AI 配置失败：%v", err)
+	}
+	if len(cfg.DecisionPresets) != 2 {
+		t.Fatalf("当前仅应内置 typesafe 与 local 两个预设，实际：%d %+v", len(cfg.DecisionPresets), cfg.DecisionPresets)
+	}
+	if cfg.DecisionPresets[0].ID != "typesafe" || cfg.DecisionPresets[1].ID != "local" {
+		t.Fatalf("预设顺序不符合预期：%+v", cfg.DecisionPresets)
+	}
+	if cfg.DecisionConfigSource != "default" || cfg.DecisionKeySource != "none" {
+		t.Fatalf("默认来源标记不符合预期：config=%s key=%s", cfg.DecisionConfigSource, cfg.DecisionKeySource)
+	}
+
+	// 保存 DecisionProvider=typesafe 且留空地址/模型时应自动补齐
+	saved, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          false,
+		DecisionProvider: "TypeSafe",
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	})
+	if err != nil {
+		t.Fatalf("保存预设配置失败：%v", err)
+	}
+	if saved.DecisionProvider != "typesafe" || saved.DecisionEndpoint != typesafeDecisionEndpoint || saved.DecisionModel != typesafeDecisionModel {
+		t.Fatalf("typesafe 预设自动补齐失败：%+v", saved)
+	}
+	if saved.DecisionConfigSource != "settings" {
+		t.Fatalf("保存后配置来源应为 settings，实际：%s", saved.DecisionConfigSource)
+	}
+
+	// 确认 SQLite 中不保存任何派生字段
+	var raw string
+	if err := store.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'ai_config_json'`).Scan(&raw); err != nil {
+		t.Fatalf("读取 app_meta 失败：%v", err)
+	}
+	for _, forbidden := range []string{"decisionPresets", "decisionConfigSource", "decisionKeySource", "decisionEnvVar"} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("派生字段 %s 不应写入 SQLite：%s", forbidden, raw)
+		}
+	}
+}
+
+func TestDecisionEnvTypesafeConservativeDefaults(t *testing.T) {
+	clearDecisionEnv(t)
+	t.Setenv(envTypesafeAPIKey, "ts-env-secret-key")
+	svc, store, backend := newTestAIService(t, nil)
+
+	cfg, err := svc.GetAIConfig()
+	if err != nil {
+		t.Fatalf("读取 AI 配置失败：%v", err)
+	}
+	if cfg.DecisionProvider != "typesafe" || cfg.DecisionEndpoint != typesafeDecisionEndpoint || cfg.DecisionModel != typesafeDecisionModel {
+		t.Fatalf("TYPESAFE_API_KEY 应预填 TypeSafe 预设，实际：%+v", cfg)
+	}
+	if !cfg.DecisionHasKey || cfg.DecisionConfigSource != "env" || cfg.DecisionKeySource != "env" || cfg.DecisionEnvVar != envTypesafeAPIKey {
+		t.Fatalf("环境变量来源字段不符合预期：%+v", cfg)
+	}
+	// 最保守策略：绝不自动开启 Enabled，绝不自动关闭 IntranetOnly
+	if cfg.Enabled {
+		t.Fatalf("环境变量绝不应自动开启 Enabled")
+	}
+	if !cfg.IntranetOnly {
+		t.Fatalf("环境变量绝不应自动关闭 IntranetOnly")
+	}
+
+	// 测试连接时仍必须被 validateAIEndpointGuardrail 硬拦截
+	res, err := svc.TestAIConnection(context.Background(), "decision")
+	if err != nil || res.OK || !strings.Contains(res.Message, "仅限本机与内网") {
+		t.Fatalf("开启内网隔离时公网 TypeSafe 预设仍应被硬拦截，实际：res=%+v err=%v", res, err)
+	}
+
+	// 环境变量 Key 绝不写入钥匙串与 SQLite
+	if _, gErr := backend.Get(keychainAIDecisionKey); gErr == nil {
+		t.Fatalf("环境变量 Key 不应写入钥匙串")
+	}
+	var raw string
+	_ = store.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'ai_config_json'`).Scan(&raw)
+	if strings.Contains(raw, "ts-env-secret-key") {
+		t.Fatalf("环境变量 Key 绝不应写入 SQLite")
+	}
+}
+
+func TestDecisionEnvNativeDoesNotOverrideSavedCustom(t *testing.T) {
+	clearDecisionEnv(t)
+	svc, _, _ := newTestAIService(t, nil)
+
+	// 用户已显式保存本机/内网预设
+	_, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          true,
+		DecisionProvider: "local",
+		DecisionEndpoint: "http://127.0.0.1:9000/v1/systemone",
+		DecisionModel:    "openjev-4b",
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	})
+	if err != nil {
+		t.Fatalf("保存本机自定义配置失败：%v", err)
+	}
+
+	// 原生 TYPESAFE_API_KEY 不得覆盖用户已保存的决策配置
+	t.Setenv(envTypesafeAPIKey, "ts-native-key")
+	cfg, _ := svc.GetAIConfig()
+	if cfg.DecisionProvider != "local" || cfg.DecisionEndpoint != "http://127.0.0.1:9000/v1/systemone" || cfg.DecisionModel != "openjev-4b" {
+		t.Fatalf("原生 TYPESAFE_API_KEY 不应覆盖已保存的本机配置：%+v", cfg)
+	}
+	if cfg.DecisionConfigSource != "settings" || cfg.DecisionKeySource != "none" || cfg.DecisionHasKey {
+		t.Fatalf("未覆盖时来源应维持 settings/none：%+v", cfg)
+	}
+
+	// 显式 AURA_DECISION_* 可以覆盖，但仍绝不改写 Enabled/IntranetOnly
+	t.Setenv(envAuraDecisionProvider, "typesafe")
+	t.Setenv(envAuraDecisionKey, "aura-explicit-key")
+	cfg2, _ := svc.GetAIConfig()
+	if cfg2.DecisionProvider != "typesafe" || cfg2.DecisionEndpoint != typesafeDecisionEndpoint || cfg2.DecisionKeySource != "env" || cfg2.DecisionEnvVar != envAuraDecisionKey {
+		t.Fatalf("显式 AURA_DECISION_* 应覆盖预设：%+v", cfg2)
+	}
+	if !cfg2.IntranetOnly || !cfg2.Enabled {
+		t.Fatalf("显式环境变量仍不应改写用户已保存的 Enabled/IntranetOnly：%+v", cfg2)
+	}
+}
+
+func TestDecisionEnvPriorityAndNoSQLitePollution(t *testing.T) {
+	clearDecisionEnv(t)
+
+	var gotAuth, gotModel string
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotModel = body.Model
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"answers":{"needs_action":{"type":"noul","noul":0.91}},"latency_ms":12,"model":"custom-env-model"}`))
+	}))
+	defer mockAI.Close()
+
+	svc, store, backend := newTestAIService(t, mockAI.Client())
+
+	// 先保存一份用户原始本机配置
+	_, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:          false,
+		DecisionProvider: "local",
+		DecisionEndpoint: "http://127.0.0.1:8123/v1/systemone",
+		DecisionModel:    "saved-local-model",
+		IntranetOnly:     true,
+		FollowUpHours:    48,
+	})
+	if err != nil {
+		t.Fatalf("保存初始配置失败：%v", err)
+	}
+
+	// 注入显式 AURA_DECISION_* 覆盖（指向本机 mock server）
+	t.Setenv(envAuraDecisionProvider, "typesafe")
+	t.Setenv(envAuraDecisionEndpoint, mockAI.URL+"/v1/systemone")
+	t.Setenv(envAuraDecisionModel, "custom-env-model")
+	t.Setenv(envAuraDecisionKey, "env-bearer-token")
+
+	envCfg, _ := svc.GetAIConfig()
+	// 在环境变量预填态下仅修改 Enabled=true 并保存
+	saved, err := svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           true,
+		DecisionProvider:  envCfg.DecisionProvider,
+		DecisionEndpoint:  envCfg.DecisionEndpoint,
+		DecisionModel:     envCfg.DecisionModel,
+		LLMEndpoint:       envCfg.LLMEndpoint,
+		LLMModel:          envCfg.LLMModel,
+		IntranetOnly:      true,
+		ReplyTone:         envCfg.ReplyTone,
+		FollowUpHours:     envCfg.FollowUpHours,
+		AutoAnalyzeOnSync: true,
+	})
+	if err != nil {
+		t.Fatalf("环境变量预填态保存开关失败：%v", err)
+	}
+	if !saved.Enabled || saved.DecisionEndpoint != mockAI.URL+"/v1/systemone" || saved.DecisionModel != "custom-env-model" {
+		t.Fatalf("保存后合并态应保持环境变量预填：%+v", saved)
+	}
+
+	// 调用测试连接验证确实使用环境变量 Key 与覆盖后的 model
+	res, err := svc.TestAIConnection(context.Background(), "decision")
+	if err != nil || !res.OK {
+		t.Fatalf("环境变量覆盖后测试连接失败：res=%+v err=%v", res, err)
+	}
+	if gotAuth != "Bearer env-bearer-token" || gotModel != "custom-env-model" {
+		t.Fatalf("请求未携带环境变量 Key/Model：auth=%q model=%q", gotAuth, gotModel)
+	}
+
+	// 确认 SQLite 未被环境变量临时值污染，钥匙串也没有写入环境变量 Key
+	stored := store.GetAIConfig()
+	if stored.DecisionProvider != "local" || stored.DecisionEndpoint != "http://127.0.0.1:8123/v1/systemone" || stored.DecisionModel != "saved-local-model" {
+		t.Fatalf("SQLite 原始配置不应被环境变量污染：%+v", stored)
+	}
+	if _, gErr := backend.Get(keychainAIDecisionKey); gErr == nil {
+		t.Fatalf("钥匙串不应写入环境变量 Key")
+	}
+
+	// 清空环境变量后应自动恢复原始本机配置
+	clearDecisionEnv(t)
+	after, _ := svc.GetAIConfig()
+	if after.DecisionProvider != "local" || after.DecisionEndpoint != "http://127.0.0.1:8123/v1/systemone" || after.DecisionModel != "saved-local-model" || after.DecisionHasKey {
+		t.Fatalf("清空环境变量后应恢复原始配置：%+v", after)
+	}
+}
+
+func TestDecisionEnvUnifiedAcrossServicesAndBreakers(t *testing.T) {
+	clearDecisionEnv(t)
+	mockCalled := make(chan string, 1)
+	mockAI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case mockCalled <- r.Header.Get("Authorization"):
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"answers": {
+				"needs_email_reply": {"type":"noul","noul":0.92},
+				"needs_external_portal_action": {"type":"noul","noul":0.05},
+				"is_automated_notice": {"type":"noul","noul":0.02},
+				"cc_mentions_me": {"type":"noul","noul":0.05},
+				"is_urgent": {"type":"noul","noul":0.80},
+				"is_sensitive_hr": {"type":"noul","noul":0.01},
+				"intent_kind": {"type":"choice","choice":"decision","confidence":0.95}
+			},
+			"latency_ms": 15,
+			"model": "env-unified-model"
+		}`))
+	}))
+	defer mockAI.Close()
+
+	svc, store, _ := newTestAIService(t, mockAI.Client())
+	acc := Account{ID: "acc-env-1", Label: "测试", Email: "me@example.test", Provider: ProviderExchangeEWS, Endpoint: "https://mail.example.test/EWS/Exchange.asmx", AuthMode: "basic"}
+	_ = store.UpsertAccount(acc)
+	inbox := Folder{ID: folderLocalID(acc.ID, "inbox"), AccountID: acc.ID, RemoteID: "inbox", DisplayName: "收件箱", FolderType: "inbox"}
+	_ = store.UpsertFolders([]Folder{inbox})
+	_ = store.UpsertMessageSummaries([]MessageSummary{{
+		ID:          messageLocalID(acc.ID, "m-env-1"),
+		AccountID:   acc.ID,
+		FolderID:    inbox.ID,
+		RemoteID:    "m-env-1",
+		Subject:     "请确认发布窗口",
+		SenderName:  "同事",
+		SenderEmail: "peer@example.test",
+		To:          []EmailAddress{{Name: "我", Email: "me@example.test"}},
+		BodyPreview: "请回复确认今晚是否发布。",
+		ReceivedAt:  time.Now().UnixMilli(),
+	}})
+
+	// 先将 Enabled=true 存入 SQLite（仅打开总开关，决策地址仍为默认）
+	_, _ = svc.SaveAIConfig(SaveAIConfigInput{
+		Enabled:           true,
+		DecisionProvider:  "local",
+		IntranetOnly:      true,
+		FollowUpHours:     48,
+		AutoAnalyzeOnSync: true,
+	})
+
+	t.Setenv(envAuraDecisionEndpoint, mockAI.URL+"/v1/systemone")
+	t.Setenv(envAuraDecisionModel, "env-unified-model")
+	t.Setenv(envAuraDecisionKey, "env-unified-key")
+
+	cur := svc.currentAIConfig()
+	if cur.DecisionEndpoint != mockAI.URL+"/v1/systemone" || cur.DecisionModel != "env-unified-model" {
+		t.Fatalf("currentAIConfig 应返回合并后的环境变量配置：%+v", cur)
+	}
+	if breakerConfigFingerprint(cur) != mockAI.URL+"/v1/systemone|env-unified-model" {
+		t.Fatalf("熔断器 key 应跟随环境变量生效配置：%s", breakerConfigFingerprint(cur))
+	}
+
+	briefing, err := svc.GetTodayBriefing(context.Background(), acc.ID)
+	if err != nil || briefing.UnanalyzedCount != 1 {
+		t.Fatalf("GetTodayBriefing 应正常读取并统计待分类邮件：%+v err=%v", briefing, err)
+	}
+
+	svc.triggerAutoDecisionAsync(acc.ID)
+	select {
+	case auth := <-mockCalled:
+		if auth != "Bearer env-unified-key" {
+			t.Fatalf("triggerAutoDecisionAsync 未携带环境变量 Key，实际：%q", auth)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("triggerAutoDecisionAsync 未走环境变量合并后的决策地址")
+	}
+}
+
+func TestDecisionEnvIgnoresUnconfiguredThirdPartyVars(t *testing.T) {
+	clearDecisionEnv(t)
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-ignored")
+	t.Setenv("OPENCODE_API_KEY", "oc-ignored")
+	t.Setenv("DIGITALOCEAN_TOKEN", "do-ignored")
+
+	svc, _, _ := newTestAIService(t, nil)
+	cfg, err := svc.GetAIConfig()
+	if err != nil {
+		t.Fatalf("读取 AI 配置失败：%v", err)
+	}
+	if cfg.DecisionProvider != "local" || cfg.DecisionEndpoint != defaultAIDecisionEndpoint || cfg.DecisionConfigSource != "default" || cfg.DecisionHasKey {
+		t.Fatalf("未内置的第三方环境变量不应影响配置：%+v", cfg)
+	}
+}

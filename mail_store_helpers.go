@@ -1359,15 +1359,23 @@ ON CONFLICT(email) DO UPDATE SET
 
 // ---- 双层 AI 配置与邮件 AI 元数据持久化 ----
 
-func (s *MailStore) GetAIConfig() AIConfig {
+// GetAIConfigWithStatus 读取持久化 AI 配置并返回 SQLite 中是否已存在显式保存记录。
+func (s *MailStore) GetAIConfigWithStatus() (AIConfig, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg := defaultAIConfig()
+	hasSaved := false
 	var raw string
 	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'ai_config_json'`).Scan(&raw); err == nil && strings.TrimSpace(raw) != "" {
 		_ = json.Unmarshal([]byte(raw), &cfg)
+		hasSaved = true
 	}
-	return normalizeAIConfig(cfg)
+	return normalizeAIConfig(cfg), hasSaved
+}
+
+func (s *MailStore) GetAIConfig() AIConfig {
+	cfg, _ := s.GetAIConfigWithStatus()
+	return cfg
 }
 
 func (s *MailStore) SaveAIConfig(cfg AIConfig) (AIConfig, error) {
@@ -1376,6 +1384,10 @@ func (s *MailStore) SaveAIConfig(cfg AIConfig) (AIConfig, error) {
 	clean := normalizeAIConfig(cfg)
 	clean.DecisionHasKey = false
 	clean.LLMHasKey = false
+	clean.DecisionConfigSource = ""
+	clean.DecisionKeySource = ""
+	clean.DecisionEnvVar = ""
+	clean.DecisionPresets = nil
 	raw, err := json.Marshal(clean)
 	if err != nil {
 		return AIConfig{}, err

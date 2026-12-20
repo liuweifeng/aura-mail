@@ -762,11 +762,10 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 // 单飞：同一时间只允许一个自动分流任务（同步/后台轮询/EAS push/IMAP 同步会频繁重复触发）。
 // 熔断：决策服务连续失败进入退避期后直接跳过，不再向不可达的网关发起任何请求。
 func (s *MailService) triggerAutoDecisionAsync(accountID string) {
-	store, err := s.ensureStore()
+	cfg, err := s.GetAIConfig()
 	if err != nil {
 		return
 	}
-	cfg := store.GetAIConfig()
 	if !cfg.Enabled || !cfg.AutoAnalyzeOnSync {
 		return
 	}
