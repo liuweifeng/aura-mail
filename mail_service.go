@@ -64,6 +64,9 @@ type MailService struct {
 	easFolderSyncMu         sync.Mutex             // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
 	easFolderOpMu           sync.Mutex             // 保护 easFolderOpLocks map
 	easFolderOpLocks        map[string]*sync.Mutex // 按 (accountID, folderID) 串行化 EAS AirSync:Sync 读写，锁序：folderOpLock -> easFolderSyncMu
+	outboxFlushMu           sync.Mutex             // 保护 outboxFlushLocks map
+	outboxFlushLocks        map[string]*sync.Mutex // 按 accountID 串行化状态写回重试队列消费（最外层锁）
+	outboxNowFn             func() time.Time       // 可选时间源（默认 time.Now），便于单测确定性验证退避
 	pushMu                  sync.RWMutex
 	pushWorkers             map[string]*pushWorkerHandle
 	bgStopCh                chan struct{}
@@ -430,9 +433,12 @@ func (s *MailService) StartBackgroundSync() {
 				}
 				settings := store.GetSyncSettings()
 				if settings.AutoSyncMinutes <= 0 {
+					// 即使关闭了自动轮询，仍轻量检查是否有到期的本地状态写回重试任务
+					s.flushDuePendingStatusWritesSafe()
 					continue
 				}
 				if now.Sub(lastRun) < time.Duration(settings.AutoSyncMinutes)*time.Minute {
+					s.flushDuePendingStatusWritesSafe()
 					continue
 				}
 				lastRun = now
@@ -532,6 +538,7 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 			healedAny = true
 		}
 		_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
+		s.flushPendingStatusWrites(ctx, acc.ID)
 	}
 
 	if len(newlyArrived) > 0 {
@@ -1205,7 +1212,12 @@ func (s *MailService) UpdateAccountProfile(input UpdateAccountProfileInput) (Acc
 		label = acc.Label
 	}
 	displayName := strings.TrimSpace(input.DisplayName)
-	return store.UpdateAccountProfile(input.AccountID, label, displayName, input.Signature, input.ReadOnlyMode)
+	updated, err := store.UpdateAccountProfile(input.AccountID, label, displayName, input.Signature, input.ReadOnlyMode)
+	if err == nil && input.ReadOnlyMode {
+		// 开启只读保护锁时立即清空该账号尚未写回的待同步队列，严守只读承诺
+		_ = store.ClearAccountPendingStatusWrites(input.AccountID)
+	}
+	return updated, err
 }
 
 // SetAccountPaused 暂停或恢复指定账号的使用（暂停后停止一切同步、排除出聚合视图并拦截写操作，同时完整保留本地缓存与钥匙串凭据）。
