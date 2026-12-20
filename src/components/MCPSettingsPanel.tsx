@@ -197,15 +197,15 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
     try {
       const snippet = await mailClient.buildMCPClientSnippet(snippetFormat);
       const ok = await copyTextToClipboard(snippet);
+      // 无论写入剪贴板是否成功，都刷新一次配置以确保首次懒生成后显示最新脱敏尾号
+      const fresh = await mailClient.getMCPConfig().catch(() => null);
+      if (fresh) setConfig(fresh);
       if (!ok) {
         onToast('写入剪贴板失败，请重试');
         return;
       }
       setCopiedSnippet(true);
       onToast('已复制带真实密钥的接入配置到剪贴板');
-      // 刷新一次配置以确保首次懒生成后显示最新脱敏尾号
-      const fresh = await mailClient.getMCPConfig().catch(() => null);
-      if (fresh) setConfig(fresh);
       window.setTimeout(() => setCopiedSnippet(false), 1800);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
@@ -266,7 +266,7 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
           <div className="font-semibold">永久 Draft-Only 安全边界（不可关闭）</div>
           <p className="mt-0.5 text-indigo-800/90">
             Local MCP Server 仅监听本机回环地址 <code className="rounded bg-indigo-500/10 px-1 py-0.5 text-[11px]">127.0.0.1</code>，
-            强制校验 Host、拒绝浏览器 Origin 并验证 Bearer 密钥。外部 Agent 绝无发送、删除、移动邮件或修改目录的权限，仅能写入本地草稿箱等待你人工确认。
+            强制校验 Host、拒绝浏览器 Origin 并验证 Bearer 密钥，所有邮件内容均强制包裹 <code className="rounded bg-indigo-500/10 px-1 py-0.5 text-[11px]">&lt;untrusted_email_content&gt;</code> 防注入边界。外部 Agent 绝无发送、删除、移动邮件或修改目录的权限，仅能写入本地草稿箱等待你人工确认。
           </p>
         </div>
       </div>
@@ -308,9 +308,10 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
           </div>
           <button
             type="button"
-            disabled={saving}
+            role="switch"
+            disabled={saving || rotating}
             onClick={handleToggleEnabled}
-            aria-pressed={config.enabled}
+            aria-checked={config.enabled}
             aria-label="开关 Local MCP Server"
             className={`relative h-6 w-11 shrink-0 rounded-full transition disabled:opacity-50 ${
               config.enabled ? 'bg-indigo-600' : 'bg-zinc-300'
@@ -333,6 +334,7 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
             type="number"
             min={1024}
             max={65535}
+            aria-label="Local MCP Server 监听端口"
             value={portInput}
             onChange={(e) => setPortInput(e.target.value)}
             className="w-24 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[12px] tabular-nums text-zinc-800 focus:border-indigo-400 focus:outline-none"
@@ -340,7 +342,7 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
           <code className="text-[12px] text-zinc-400">/mcp</code>
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || rotating}
             onClick={handleApplyPort}
             className="ml-auto rounded-lg border border-black/[0.08] bg-white px-3 py-1 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-50"
           >
@@ -364,7 +366,7 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
           </div>
           <button
             type="button"
-            disabled={rotating}
+            disabled={rotating || saving}
             onClick={() => void handleRotateToken()}
             className="inline-flex items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-700 transition hover:bg-zinc-50 disabled:opacity-50"
           >
@@ -399,7 +401,7 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
           <button
             type="button"
             onClick={() => void handleCopySnippet()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-indigo-500"
+            className="inline-flex min-w-[126px] items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-indigo-500"
           >
             {copiedSnippet ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
             <span>{copiedSnippet ? '已复制' : '复制带密钥配置'}</span>
@@ -411,6 +413,7 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
         </pre>
         <p className="mt-1.5 text-[11px] text-zinc-400">
           为降低泄露风险，明文密钥仅保存在系统钥匙串中且不在界面常驻显示；点击「复制带密钥配置」时由后端一次性写入剪贴板。
+          {snippetFormat === 'claude-cli' ? ' 命令行包含密钥参数，执行后请注意清理本地 Shell 历史记录。' : ''}
         </p>
       </div>
 
@@ -439,9 +442,11 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
                 </div>
                 <button
                   type="button"
+                  role="switch"
                   disabled={togglingAccountId === acc.id}
                   onClick={() => void handleToggleAccountMCP(acc)}
-                  aria-pressed={acc.mcpAccessible}
+                  aria-checked={acc.mcpAccessible}
+                  aria-label={`允许 MCP 访问账号 ${acc.label}`}
                   className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-50 ${
                     acc.mcpAccessible ? 'bg-indigo-600' : 'bg-zinc-300'
                   }`}
@@ -497,8 +502,8 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
               },
               {
                 key: 'piiRedaction' as const,
-                title: '本地 PII 预脱敏与不可信边界包裹',
-                desc: '返回前掩码手机号、身份证号、银行卡号（Luhn）、私钥与 API 密钥，并包裹 <untrusted_email_content>。',
+                title: '本地 PII 预脱敏',
+                desc: '返回前自动掩码手机号、身份证号、银行卡号（Luhn）、私钥、JSON 凭据与 API 密钥。',
                 value: config.piiRedaction,
                 onToggle: handleTogglePIIRedaction,
               },
@@ -511,9 +516,11 @@ export const MCPSettingsPanel: React.FC<MCPSettingsPanelProps> = ({
               </div>
               <button
                 type="button"
-                disabled={saving}
+                role="switch"
+                disabled={saving || rotating}
                 onClick={item.onToggle}
-                aria-pressed={item.value}
+                aria-checked={item.value}
+                aria-label={item.title}
                 className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-50 ${
                   item.value ? 'bg-indigo-600' : 'bg-zinc-300'
                 }`}

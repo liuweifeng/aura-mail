@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ func mcpToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "list_accounts",
-			"description": "列出已在 Aura Mail 中显式授权给 Local MCP Server 的邮箱账号（不包含任何凭据与未授权账号）。",
+			"description": "列出已在 Aura Mail 中显式授权给 Local MCP Server 的邮箱账号（不包含任何凭据与未授权账号；包含已缓存的暂停账号并标注 paused 状态）。",
 			"inputSchema": map[string]any{
 				"type":                 "object",
 				"properties":           map[string]any{},
@@ -40,7 +41,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "get_today_briefing",
-			"description": "获取已授权邮箱范围内的今日聚焦态势（待你行动、超期跟进与未读统计，已过滤敏感 HR 邮件并脱敏）。",
+			"description": "获取已授权邮箱范围内的今日聚焦态势（待你行动、超期跟进与未读统计，已排除归档/稍后/已回复及敏感 HR 邮件并脱敏）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -51,7 +52,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "search_messages",
-			"description": "基于本地 SQLite / FTS5 检索已授权邮箱的邮件摘要（零远端网络请求，自动过滤敏感邮件并脱敏）。",
+			"description": "基于本地 SQLite 检索已授权邮箱的邮件摘要（零远端网络请求，排除密送人侧信道，自动过滤敏感 HR 邮件并脱敏）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -98,7 +99,7 @@ func mcpToolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "create_reply_draft",
-			"description": "永久 Draft-Only：基于指定已授权邮件在本地草稿箱生成回复/回复全部草稿（不会发送、不会自动同步服务器）。",
+			"description": "永久 Draft-Only：基于指定已授权邮件在本地草稿箱生成回复/回复全部草稿（不会发送、不会自动同步服务器；需同时开启 readEmails 与 createDrafts 权限）。",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -144,6 +145,35 @@ func (s *MailService) sanitizeMCPText(cfg MCPConfig, text string) string {
 		text = redactPIIForMCP(text)
 	}
 	return wrapUntrustedEmailContent(text)
+}
+
+func (s *MailService) sanitizeMCPAddresses(cfg MCPConfig, addrs []EmailAddress) []map[string]string {
+	out := make([]map[string]string, 0, len(addrs))
+	for _, a := range addrs {
+		name := a.Name
+		if strings.TrimSpace(name) != "" {
+			name = s.sanitizeMCPText(cfg, name)
+		}
+		out = append(out, map[string]string{
+			"name":  name,
+			"email": a.Email,
+		})
+	}
+	return out
+}
+
+func extractCachedPlainBody(store *MailStore, msg MessageSummary) (string, bool) {
+	bt, bh, tx, ok, _ := store.GetCachedBodyChecked(msg.ID, msg)
+	if !ok {
+		return "", false
+	}
+	if strings.TrimSpace(tx) != "" {
+		return tx, true
+	}
+	if bt == "html" {
+		return stripHTMLToPlainText(bh), true
+	}
+	return "", true
 }
 
 func (s *MailService) authorizeMCPAccounts(store *MailStore, requestedAccountID string) (map[string]Account, []Account, error) {
@@ -212,10 +242,13 @@ func (s *MailService) executeMCPTool(ctx context.Context, clientName, toolName s
 		var args struct {
 			AccountID string `json:"account_id"`
 		}
-		if len(rawArgs) > 0 {
-			_ = json.Unmarshal(rawArgs, &args)
+		if len(strings.TrimSpace(string(rawArgs))) > 0 {
+			if err := json.Unmarshal(rawArgs, &args); err != nil {
+				s.recordMCPAudit(clientName, "tools/call", toolName, "", "error", "invalid_args", start)
+				return mcpToolError("参数格式错误")
+			}
 		}
-		data, err := s.buildMCPTodayBriefing(store, cfg, args.AccountID)
+		data, err := s.buildMCPTodayBriefing(ctx, store, cfg, args.AccountID)
 		if err != nil {
 			s.recordMCPAudit(clientName, "tools/call", toolName, args.AccountID, "blocked", "account_denied", start)
 			return mcpToolError(err.Error())
@@ -299,14 +332,14 @@ func (s *MailService) executeMCPTool(ctx context.Context, clientName, toolName s
 			s.recordMCPAudit(clientName, "tools/call", toolName, "", "error", "invalid_args", start)
 			return mcpToolError("参数格式错误")
 		}
-		allowedMap, _, err := s.authorizeMCPAccounts(store, args.AccountID)
-		if err != nil {
-			s.recordMCPAudit(clientName, "tools/call", toolName, args.AccountID, "blocked", "account_denied", start)
-			return mcpToolError(err.Error())
+		accountID := strings.TrimSpace(args.AccountID)
+		if accountID == "" {
+			s.recordMCPAudit(clientName, "tools/call", toolName, "", "error", "empty_account_id", start)
+			return mcpToolError("account_id 不能为空")
 		}
-		if len(allowedMap) == 0 {
-			s.recordMCPAudit(clientName, "tools/call", toolName, args.AccountID, "blocked", "account_denied", start)
-			return mcpToolError("请先在 Aura Mail 中为目标账号开启 MCP 授权")
+		if _, _, err := s.authorizeMCPAccounts(store, accountID); err != nil {
+			s.recordMCPAudit(clientName, "tools/call", toolName, accountID, "blocked", "account_denied", start)
+			return mcpToolError(err.Error())
 		}
 		toStr := strings.Join(cleanAddrSlice(args.To), ", ")
 		if toStr == "" {
@@ -314,7 +347,7 @@ func (s *MailService) executeMCPTool(ctx context.Context, clientName, toolName s
 			return mcpToolError("收件人列表不能为空")
 		}
 		draft, err := store.SaveDraft(LocalDraft{
-			AccountID:      strings.TrimSpace(args.AccountID),
+			AccountID:      accountID,
 			To:             toStr,
 			Cc:             strings.Join(cleanAddrSlice(args.Cc), ", "),
 			Subject:        strings.TrimSpace(args.Subject),
@@ -338,9 +371,9 @@ func (s *MailService) executeMCPTool(ctx context.Context, clientName, toolName s
 		})
 
 	case "create_reply_draft":
-		if !cfg.Permissions.CreateDrafts {
+		if !cfg.Permissions.CreateDrafts || !cfg.Permissions.ReadEmails {
 			s.recordMCPAudit(clientName, "tools/call", toolName, "", "blocked", "permission_denied", start)
-			return mcpToolError("已关闭「允许创建本地草稿」权限")
+			return mcpToolError("需要同时开启「读取邮件与简报」与「允许创建本地草稿」权限")
 		}
 		var args struct {
 			MessageID string `json:"message_id"`
@@ -361,22 +394,14 @@ func (s *MailService) executeMCPTool(ctx context.Context, clientName, toolName s
 			s.recordMCPAudit(clientName, "tools/call", toolName, msgID, "error", "message_not_found", start)
 			return mcpToolError("未找到指定邮件")
 		}
-		msgList := s.attachAIMetaToSummaries(store, []MessageSummary{msg})
-		msg = msgList[0]
+		msg = s.attachAIMetaToSummaries(store, []MessageSummary{msg})[0]
 		allowedMap, _, err := s.authorizeMCPAccounts(store, msg.AccountID)
 		if err != nil {
 			s.recordMCPAudit(clientName, "tools/call", toolName, msgID, "blocked", "account_denied", start)
 			return mcpToolError(err.Error())
 		}
 		acc := allowedMap[msg.AccountID]
-		cachedBody := ""
-		if bt, bh, tx, ok, _ := store.GetCachedBodyChecked(msg.ID, msg); ok {
-			if strings.TrimSpace(tx) != "" {
-				cachedBody = tx
-			} else if bt == "html" {
-				cachedBody = stripHTMLToPlainText(bh)
-			}
-		}
+		cachedBody, _ := extractCachedPlainBody(store, msg)
 		if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(msg, cachedBody) {
 			s.recordMCPAudit(clientName, "tools/call", toolName, msgID, "blocked", "sensitive_hr_blocked", start)
 			return mcpToolError("该邮件被判定为 HR/薪资敏感邮件，已按安全策略拦截")
@@ -409,7 +434,7 @@ func (s *MailService) executeMCPTool(ctx context.Context, clientName, toolName s
 			"replyToMessageId": draft.ReplyToMessageID,
 			"to":               toList,
 			"cc":               ccList,
-			"subject":          draft.Subject,
+			"subject":          s.sanitizeMCPText(cfg, draft.Subject),
 			"syncedToServer":   false,
 			"source":           draft.Source,
 			"message":          "已写入 Aura Mail 本地草稿箱（永久 Draft-Only，请提示用户在客户端人工核对后发送）。",
@@ -438,7 +463,7 @@ func (s *MailService) executeMCPResourceRead(ctx context.Context, clientName, ur
 
 	trimmed := strings.TrimSpace(uri)
 	if trimmed == "aura://today/briefing" {
-		data, err := s.buildMCPTodayBriefing(store, cfg, "")
+		data, err := s.buildMCPTodayBriefing(ctx, store, cfg, "")
 		if err != nil {
 			s.recordMCPAudit(clientName, "resources/read", "", trimmed, "blocked", "account_denied", start)
 			return nil, &jsonRPCError{Code: -32001, Message: err.Error()}
@@ -471,7 +496,7 @@ func (s *MailService) executeMCPResourceRead(ctx context.Context, clientName, ur
 	return nil, &jsonRPCError{Code: -32002, Message: "不支持的资源 URI：" + trimmed}
 }
 
-func (s *MailService) buildMCPTodayBriefing(store *MailStore, cfg MCPConfig, requestedAccountID string) (map[string]any, error) {
+func (s *MailService) buildMCPTodayBriefing(ctx context.Context, store *MailStore, cfg MCPConfig, requestedAccountID string) (map[string]any, error) {
 	_, allowed, err := s.authorizeMCPAccounts(store, requestedAccountID)
 	if err != nil {
 		return nil, err
@@ -482,60 +507,120 @@ func (s *MailService) buildMCPTodayBriefing(store *MailStore, cfg MCPConfig, req
 			"accountCount":   0,
 			"unreadCount":    0,
 			"actionCount":    0,
+			"waitingCount":   0,
 			"actionItems":    []any{},
+			"waitingItems":   []any{},
 			"message":        "暂无授权给 Local MCP Server 的邮箱账号。",
 		}, nil
 	}
 
 	unreadCount := 0
-	actionItems := make([]map[string]any, 0)
 	filteredSensitive := 0
+	actionItems := make([]map[string]any, 0)
+	waitingItems := make([]map[string]any, 0)
 
 	for _, acc := range allowed {
-		inboxMsgs, err := store.ListMessages(MessageListQuery{
+		// 统计非归档、非稍后、非敏感的收件箱未读数
+		if inboxMsgs, err := store.ListMessages(MessageListQuery{
 			AccountID: acc.ID,
 			View:      "inbox",
-			Limit:     40,
-		})
+			Limit:     80,
+		}); err == nil {
+			inboxMsgs = s.attachAIMetaToSummaries(store, inboxMsgs)
+			for _, m := range inboxMsgs {
+				if m.LocalArchived || strings.TrimSpace(m.LocalSnoozedUntil) != "" {
+					continue
+				}
+				bodyText := ""
+				if m.BodyCached {
+					bodyText, _ = extractCachedPlainBody(store, m)
+				}
+				if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
+					filteredSensitive++
+					continue
+				}
+				if !m.IsRead {
+					unreadCount++
+				}
+			}
+		}
+
+		// 复用 GetTodayBriefing 口径（已排除归档/稍后/已回复，包含超期跟进）
+		brief, err := s.GetTodayBriefing(ctx, acc.ID)
 		if err != nil {
 			continue
 		}
-		inboxMsgs = s.attachAIMetaToSummaries(store, inboxMsgs)
-		for _, m := range inboxMsgs {
-			if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, "") {
+		for _, m := range brief.ActionMessages {
+			bodyText := ""
+			if m.BodyCached {
+				bodyText, _ = extractCachedPlainBody(store, m)
+			}
+			if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
 				filteredSensitive++
 				continue
 			}
-			if !m.IsRead {
-				unreadCount++
-			}
-			if m.AI != nil && m.AI.Category == "action" {
-				preview := m.AI.OneLineAsk
-				if strings.TrimSpace(preview) == "" {
-					preview = m.BodyPreview
+			preview := m.BodyPreview
+			priority := "medium"
+			if m.AI != nil {
+				if strings.TrimSpace(m.AI.OneLineAsk) != "" {
+					preview = m.AI.OneLineAsk
 				}
-				actionItems = append(actionItems, map[string]any{
-					"uri":        mcpMailURIPrefix + m.ID,
-					"messageId":  m.ID,
-					"accountId":  m.AccountID,
-					"subject":    s.sanitizeMCPText(cfg, m.Subject),
-					"senderName": m.SenderName,
-					"senderEmail": m.SenderEmail,
-					"receivedAt": m.ReceivedAt,
-					"priority":   m.AI.Priority,
-					"summary":    s.sanitizeMCPText(cfg, preview),
-				})
+				if m.AI.Priority != "" {
+					priority = m.AI.Priority
+				}
 			}
+			senderName := m.SenderName
+			if strings.TrimSpace(senderName) != "" {
+				senderName = s.sanitizeMCPText(cfg, senderName)
+			}
+			actionItems = append(actionItems, map[string]any{
+				"uri":         mcpMailURIPrefix + m.ID,
+				"messageId":   m.ID,
+				"accountId":   m.AccountID,
+				"subject":     s.sanitizeMCPText(cfg, m.Subject),
+				"senderName":  senderName,
+				"senderEmail": m.SenderEmail,
+				"receivedAt":  m.ReceivedAt,
+				"priority":    priority,
+				"summary":     s.sanitizeMCPText(cfg, preview),
+			})
+		}
+
+		for _, w := range brief.WaitingItems {
+			m := w.Message
+			bodyText := ""
+			if m.BodyCached {
+				bodyText, _ = extractCachedPlainBody(store, m)
+			}
+			if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
+				filteredSensitive++
+				continue
+			}
+			recipient := w.Recipient
+			if strings.TrimSpace(recipient) != "" {
+				recipient = s.sanitizeMCPText(cfg, recipient)
+			}
+			waitingItems = append(waitingItems, map[string]any{
+				"uri":          mcpMailURIPrefix + m.ID,
+				"messageId":    m.ID,
+				"accountId":    m.AccountID,
+				"subject":      s.sanitizeMCPText(cfg, m.Subject),
+				"recipient":    recipient,
+				"waitingHours": w.WaitingHours,
+				"receivedAt":   m.ReceivedAt,
+			})
 		}
 	}
 
 	return map[string]any{
-		"securityNotice":        mcpSecurityNotice,
-		"accountCount":          len(allowed),
-		"unreadCount":           unreadCount,
-		"actionCount":           len(actionItems),
+		"securityNotice":         mcpSecurityNotice,
+		"accountCount":           len(allowed),
+		"unreadCount":            unreadCount,
+		"actionCount":            len(actionItems),
+		"waitingCount":           len(waitingItems),
 		"filteredSensitiveCount": filteredSensitive,
-		"actionItems":           actionItems,
+		"actionItems":            actionItems,
+		"waitingItems":           waitingItems,
 	}, nil
 }
 
@@ -546,7 +631,7 @@ func (s *MailService) runMCPSearch(store *MailStore, cfg MCPConfig, query, accou
 	if limit > mcpMaxSearchLimit {
 		limit = mcpMaxSearchLimit
 	}
-	allowedMap, allowedList, err := s.authorizeMCPAccounts(store, accountID)
+	_, allowedList, err := s.authorizeMCPAccounts(store, accountID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -558,12 +643,14 @@ func (s *MailService) runMCPSearch(store *MailStore, cfg MCPConfig, query, accou
 		}, 0, nil
 	}
 
-	searchScope := ""
-	if strings.TrimSpace(accountID) != "" {
-		searchScope = strings.TrimSpace(accountID)
+	candidateLimit := limit * 4
+	if candidateLimit < 60 {
+		candidateLimit = 60
 	}
-	// 多取一些候选以便过滤未授权账号与敏感邮件后仍能凑足 limit
-	candidates, err := store.SearchLocal(searchScope, query, limit*4)
+	if candidateLimit > 200 {
+		candidateLimit = 200
+	}
+	candidates, err := store.SearchLocalForMCP(accountID, query, candidateLimit)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -574,9 +661,6 @@ func (s *MailService) runMCPSearch(store *MailStore, cfg MCPConfig, query, accou
 	skippedSensitive := 0
 
 	for _, m := range candidates {
-		if _, ok := allowedMap[m.AccountID]; !ok {
-			continue
-		}
 		if unreadOnly && m.IsRead {
 			continue
 		}
@@ -590,16 +674,24 @@ func (s *MailService) runMCPSearch(store *MailStore, cfg MCPConfig, query, accou
 				continue
 			}
 		}
-		if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, "") {
+		bodyText := ""
+		if m.BodyCached {
+			bodyText, _ = extractCachedPlainBody(store, m)
+		}
+		if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(m, bodyText) {
 			skippedSensitive++
 			continue
+		}
+		senderName := m.SenderName
+		if strings.TrimSpace(senderName) != "" {
+			senderName = s.sanitizeMCPText(cfg, senderName)
 		}
 		results = append(results, map[string]any{
 			"uri":            mcpMailURIPrefix + m.ID,
 			"messageId":      m.ID,
 			"accountId":      m.AccountID,
 			"subject":        s.sanitizeMCPText(cfg, m.Subject),
-			"senderName":     m.SenderName,
+			"senderName":     senderName,
 			"senderEmail":    m.SenderEmail,
 			"receivedAt":     m.ReceivedAt,
 			"isRead":         m.IsRead,
@@ -642,13 +734,9 @@ func (s *MailService) readMCPMessage(ctx context.Context, store *MailStore, cfg 
 	plainBody := ""
 	var attachments []AttachmentMeta
 
-	if bt, bh, tx, ok, _ := store.GetCachedBodyChecked(msg.ID, msg); ok {
+	if cached, ok := extractCachedPlainBody(store, msg); ok {
 		bodyCached = true
-		if strings.TrimSpace(tx) != "" {
-			plainBody = tx
-		} else if bt == "html" {
-			plainBody = stripHTMLToPlainText(bh)
-		}
+		plainBody = cached
 		attachments, _ = store.ListAttachments(msg.ID)
 	} else if fetchIfMissing {
 		if acc.Paused {
@@ -686,7 +774,14 @@ func (s *MailService) readMCPMessage(ctx context.Context, store *MailStore, cfg 
 			"downloaded":  att.Downloaded,
 		}
 		if includeTextAttachments && cfg.Permissions.ReadAttachments && att.Downloaded {
-			if content, ok := readSafeMCPTextAttachment(store.attachmentDir, att); ok {
+			content, skipReason := readSafeMCPTextAttachment(store.attachmentDir, msg.AccountID, msg.ID, att)
+			if skipReason != "" {
+				entry["textContentSkippedReason"] = skipReason
+			} else {
+				// 第三轮敏感检查：若纯文本附件含 HR/薪资敏感词，直接拦截整封邮件
+				if cfg.Permissions.BlockSensitiveHR && isSensitiveHRMessage(msg, content) {
+					return nil, msgID, "blocked", "sensitive_hr_blocked", errors.New("该邮件附件包含 HR/薪资敏感内容，已按安全策略拦截")
+				}
 				entry["textContent"] = s.sanitizeMCPText(cfg, content)
 			}
 		}
@@ -701,16 +796,20 @@ func (s *MailService) readMCPMessage(ctx context.Context, store *MailStore, cfg 
 		hint = "正文尚未缓存在本地；可传 fetch_if_missing: true 按需拉取，或在 Aura Mail 中打开该邮件。"
 	}
 
+	senderName := msg.SenderName
+	if strings.TrimSpace(senderName) != "" {
+		senderName = s.sanitizeMCPText(cfg, senderName)
+	}
 	res := map[string]any{
 		"securityNotice": mcpSecurityNotice,
 		"uri":            mcpMailURIPrefix + msg.ID,
 		"messageId":      msg.ID,
 		"accountId":      msg.AccountID,
 		"subject":        s.sanitizeMCPText(cfg, msg.Subject),
-		"senderName":     msg.SenderName,
+		"senderName":     senderName,
 		"senderEmail":    msg.SenderEmail,
-		"to":             msg.To,
-		"cc":             msg.Cc,
+		"to":             s.sanitizeMCPAddresses(cfg, msg.To),
+		"cc":             s.sanitizeMCPAddresses(cfg, msg.Cc),
 		"receivedAt":     msg.ReceivedAt,
 		"isRead":         msg.IsRead,
 		"bodyCached":     bodyCached,
@@ -720,44 +819,63 @@ func (s *MailService) readMCPMessage(ctx context.Context, store *MailStore, cfg 
 	if hint != "" {
 		res["hint"] = hint
 	}
-	return res, sanitizeAuditText(msg.Subject, 80), "allowed", "", nil
+	return res, sanitizeAuditText(redactPIIForMCP(msg.Subject), 80), "allowed", "", nil
 }
 
-// readSafeMCPTextAttachment 仅允许读取受控附件目录内、已下载、白名单纯文本扩展名且 <=64KB 的合法 UTF-8 文件。
-func readSafeMCPTextAttachment(baseDir string, att AttachmentMeta) (string, bool) {
-	if strings.TrimSpace(baseDir) == "" || strings.TrimSpace(att.LocalPath) == "" {
-		return "", false
+// readSafeMCPTextAttachment 仅允许读取当前邮件专属附件目录内、已下载、双端扩展名白名单、
+// <=64KB 且无 NUL 字节的合法 UTF-8 纯文本文件，并通过句柄读取消除 stat/read TOCTOU。
+func readSafeMCPTextAttachment(attachmentRoot, accountID, messageID string, att AttachmentMeta) (string, string) {
+	if strings.TrimSpace(attachmentRoot) == "" || strings.TrimSpace(att.LocalPath) == "" {
+		return "", "file_missing"
 	}
-	ext := strings.ToLower(filepath.Ext(att.Name))
-	if !mcpAllowedTextAttachmentExts[ext] {
-		return "", false
+	if !mcpAllowedTextAttachmentExts[strings.ToLower(filepath.Ext(att.Name))] {
+		return "", "unsupported_extension"
 	}
-	absBase, err := filepath.EvalSymlinks(baseDir)
+	msgBaseDir := filepath.Join(attachmentRoot, sanitizePathSegment(accountID), sanitizePathSegment(messageID))
+	absBase, err := filepath.EvalSymlinks(msgBaseDir)
 	if err != nil {
-		return "", false
+		return "", "path_out_of_scope"
 	}
 	absTarget, err := filepath.EvalSymlinks(att.LocalPath)
 	if err != nil {
-		return "", false
+		return "", "file_missing"
 	}
 	rel, err := filepath.Rel(absBase, absTarget)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", false
+		return "", "path_out_of_scope"
 	}
-	info, err := os.Stat(absTarget)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > mcpMaxTextAttachmentBytes {
-		return "", false
+	// 同时校验真实解析后文件扩展名，防止元数据篡改绕过白名单
+	if !mcpAllowedTextAttachmentExts[strings.ToLower(filepath.Ext(absTarget))] {
+		return "", "unsupported_extension"
 	}
-	raw, err := os.ReadFile(absTarget)
-	if err != nil || len(raw) > mcpMaxTextAttachmentBytes || !utf8.Valid(raw) {
-		return "", false
+	f, err := os.Open(absTarget)
+	if err != nil {
+		return "", "file_missing"
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "not_regular_file"
+	}
+	if info.Size() > mcpMaxTextAttachmentBytes {
+		return "", "too_large"
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, mcpMaxTextAttachmentBytes+1))
+	if err != nil {
+		return "", "read_failed"
+	}
+	if len(raw) > mcpMaxTextAttachmentBytes {
+		return "", "too_large"
+	}
+	if !utf8.Valid(raw) {
+		return "", "invalid_utf8"
 	}
 	for _, b := range raw {
 		if b == 0 {
-			return "", false
+			return "", "binary_content"
 		}
 	}
-	return string(raw), true
+	return string(raw), ""
 }
 
 func cleanAddrSlice(in []string) []string {
@@ -838,30 +956,50 @@ func (s *MailService) GetMCPConfig() (MCPConfig, error) {
 	return s.fillMCPConfigRuntime(cfg), nil
 }
 
-// SaveMCPConfig 校验并保存配置，并按新状态启动/重启/停止本机 127.0.0.1 监听器。
+// SaveMCPConfig 原子校验、切换本机 127.0.0.1 监听器并持久化配置。
+// 若目标端口已被占用，则保持旧监听与旧持久化配置完全不变并返回错误。
 func (s *MailService) SaveMCPConfig(cfg MCPConfig) (MCPConfig, error) {
 	store, err := s.ensureStore()
 	if err != nil {
 		return MCPConfig{}, err
 	}
-	saved, err := store.SaveMCPConfig(cfg)
+	norm, err := normalizeMCPConfig(cfg)
 	if err != nil {
 		return MCPConfig{}, err
 	}
-	_, applyErr := s.applyMCPServerState(saved)
-	out := s.fillMCPConfigRuntime(saved)
-	if applyErr != nil {
-		return out, applyErr
+
+	rt := s.mcpState()
+	rt.opMu.Lock()
+	defer rt.opMu.Unlock()
+
+	if _, applyErr := s.applyMCPServerStateLocked(norm); applyErr != nil {
+		prev, gErr := store.GetMCPConfig()
+		if gErr != nil {
+			prev = norm
+		}
+		return s.fillMCPConfigRuntime(prev), applyErr
 	}
-	return out, nil
+
+	saved, err := store.SaveMCPConfig(norm)
+	if err != nil {
+		return s.fillMCPConfigRuntime(norm), err
+	}
+	return s.fillMCPConfigRuntime(saved), nil
 }
 
-// RotateMCPToken 生成全新的高熵 Bearer Token 写入钥匙串，并立即热更新运行中服务（旧 Token 即刻失效）。
+// RotateMCPToken 生成全新的高熵 Bearer Token 写入钥匙串，热更新运行中服务并清空旧会话。
 func (s *MailService) RotateMCPToken() (MCPConfig, error) {
+	if s.creds == nil {
+		return MCPConfig{}, errors.New("钥匙串存储未初始化")
+	}
 	store, err := s.ensureStore()
 	if err != nil {
 		return MCPConfig{}, err
 	}
+	rt := s.mcpState()
+	rt.opMu.Lock()
+	defer rt.opMu.Unlock()
+
 	tok, err := generateMCPToken()
 	if err != nil {
 		return MCPConfig{}, err
@@ -869,7 +1007,7 @@ func (s *MailService) RotateMCPToken() (MCPConfig, error) {
 	if err := s.creds.SaveMCPToken(tok); err != nil {
 		return MCPConfig{}, err
 	}
-	s.mcpState().setToken(tok)
+	rt.setTokenAndClearSessions(tok)
 	cfg, err := store.GetMCPConfig()
 	if err != nil {
 		return MCPConfig{}, err
@@ -887,7 +1025,10 @@ func (s *MailService) BuildMCPClientSnippet(format string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	rt := s.mcpState()
+	rt.opMu.Lock()
 	tok, err := s.ensureMCPToken()
+	rt.opMu.Unlock()
 	if err != nil {
 		return "", err
 	}

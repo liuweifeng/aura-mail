@@ -1088,7 +1088,7 @@ export const MailService = {
   retryAIDecision: bind<[string], Record<string, string>>("MailService.RetryAIDecision", (accountID: string) => [accountID]),
   /** RevealAttachment 在访达中定位已下载的本地附件缓存文件。 */
   revealAttachment: bind<[string], AttachmentMeta>("MailService.RevealAttachment", (attachmentID: string) => [attachmentID]),
-  /** RotateMCPToken 生成全新的高熵 Bearer Token 写入钥匙串，并立即热更新运行中服务（旧 Token 即刻失效）。 */
+  /** RotateMCPToken 生成全新的高熵 Bearer Token 写入钥匙串，热更新运行中服务并清空旧会话。 */
   rotateMCPToken: bind<[], MCPConfig>("MailService.RotateMCPToken", () => []),
   /**
    * SaveAIConfig 保存双层 AI 模型配置与安全护栏；API Key 加密写入 macOS 钥匙串，绝不落盘 SQLite。
@@ -1099,7 +1099,10 @@ export const MailService = {
   /** SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。 */
   saveAttachmentAs: bind<[string], string>("MailService.SaveAttachmentAs", (attachmentID: string) => [attachmentID]),
   saveDraft: bind<[LocalDraft], LocalDraft>("MailService.SaveDraft", (draft: LocalDraft) => [draft]),
-  /** SaveMCPConfig 校验并保存配置，并按新状态启动/重启/停止本机 127.0.0.1 监听器。 */
+  /**
+   * SaveMCPConfig 原子校验、切换本机 127.0.0.1 监听器并持久化配置。
+   * 若目标端口已被占用，则保持旧监听与旧持久化配置完全不变并返回错误。
+   */
   saveMCPConfig: bind<[MCPConfig], MCPConfig>("MailService.SaveMCPConfig", (cfg: MCPConfig) => [cfg]),
   /** SavePastedImage 将前端粘贴或插入的 Base64 图片安全落盘至本地缓存目录，用于撰写内联图预览与发信附件上传。 */
   savePastedImage: bind<[string, string], OutgoingAttachment>("MailService.SavePastedImage", (base64Data: string, mimeType: string) => [base64Data, mimeType]),

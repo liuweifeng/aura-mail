@@ -624,6 +624,110 @@ LIMIT ?`, args...)
 	}
 	defer rows.Close()
 
+	return s.scanSearchRows(rows)
+}
+
+// SearchLocalForMCP 是专供 Local MCP Server 使用的受控本地检索：
+// 1. 排除 b.bcc_json，消除密送人关键词枚举侧信道；
+// 2. 在 SQL 层强制限定 a.mcp_accessible = 1，防止未授权账号邮件挤压候选导致饥饿；
+// 3. 无论是否指定 accountID，统一包含本地已缓存的暂停账号（与 list_accounts / get_today_briefing 口径一致）。
+func (s *MailStore) SearchLocalForMCP(accountID, query string, limit int) ([]MessageSummary, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return []MessageSummary{}, nil
+	}
+	if limit <= 0 {
+		limit = 60
+	}
+	if limit > 200 {
+		limit = 200
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cols := []string{
+		"m.subject",
+		"m.sender_name",
+		"m.sender_email",
+		"m.to_json",
+		"m.cc_json",
+		"m.body_preview",
+		"COALESCE(b.body_text, '')",
+	}
+	var parts []string
+	var matchArgs []any
+	if emailLikeSearchQuery(q) {
+		escaped := escapeLikePattern(q)
+		patterns := []string{
+			escaped + "%",
+			"%\"" + escaped + "%",
+			"%<" + escaped + "%",
+			"% " + escaped + "%",
+			"%," + escaped + "%",
+			"%;" + escaped + "%",
+			"%(" + escaped + "%",
+			"%:" + escaped + "%",
+			"%\n" + escaped + "%",
+			"%\t" + escaped + "%",
+		}
+		for _, col := range cols {
+			for _, pattern := range patterns {
+				parts = append(parts, col+" LIKE ? ESCAPE '\\'")
+				matchArgs = append(matchArgs, pattern)
+			}
+		}
+	} else {
+		like := "%" + q + "%"
+		for _, col := range cols {
+			parts = append(parts, col+" LIKE ?")
+			matchArgs = append(matchArgs, like)
+		}
+	}
+	predicate := strings.Join(parts, " OR ")
+
+	const searchColumns = `
+SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
+	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
+	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
+	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity
+FROM messages m
+JOIN accounts a ON a.id = m.account_id
+LEFT JOIN message_bodies b ON b.message_id = m.id
+WHERE a.mcp_accessible = 1`
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	accID := strings.TrimSpace(accountID)
+	if accID != "" && accID != "all" {
+		args := make([]any, 0, 2+len(matchArgs))
+		args = append(args, accID)
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
+	AND m.account_id = ?
+	AND (`+predicate+`)
+ORDER BY m.received_at DESC
+LIMIT ?`, args...)
+	} else {
+		args := make([]any, 0, 1+len(matchArgs))
+		args = append(args, matchArgs...)
+		args = append(args, limit)
+		rows, err = s.db.Query(searchColumns+`
+	AND (`+predicate+`)
+ORDER BY m.received_at DESC
+LIMIT ?`, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return s.scanSearchRows(rows)
+}
+
+func (s *MailStore) scanSearchRows(rows *sql.Rows) ([]MessageSummary, error) {
 	result := make([]MessageSummary, 0)
 	for rows.Next() {
 		m, err := scanMessageSummary(rows)
@@ -801,7 +905,7 @@ ON CONFLICT(id) DO UPDATE SET
 	source_agent = CASE WHEN ? != '' THEN ? ELSE local_drafts.source_agent END,
 	updated_at = excluded.updated_at,
 	attachments_json = CASE WHEN excluded.attachments_json != '[]' THEN excluded.attachments_json ELSE local_drafts.attachments_json END
-`, d.ID, d.AccountID, d.ReplyToMessageID, d.To, d.Cc, d.Bcc, d.Subject, d.Body, d.RemoteID, boolToInt(d.SyncedToServer), insertSource, d.SourceAgent, d.UpdatedAt, attachmentsRaw, d.Source, d.Source, d.SourceAgent, d.SourceAgent)
+`, d.ID, d.AccountID, d.ReplyToMessageID, d.To, d.Cc, d.Bcc, d.Subject, d.Body, d.RemoteID, boolToInt(d.SyncedToServer), insertSource, d.SourceAgent, d.UpdatedAt, attachmentsRaw, d.Source, d.Source, d.Source, d.SourceAgent)
 	if err == nil && d.Source == "" {
 		var savedSource, savedAgent string
 		if qErr := s.db.QueryRow(`SELECT source, source_agent FROM local_drafts WHERE id = ?`, d.ID).Scan(&savedSource, &savedAgent); qErr == nil {

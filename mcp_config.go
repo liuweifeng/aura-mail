@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,12 +150,24 @@ func (s *MailStore) GetMCPConfig() (MCPConfig, error) {
 	cfg := defaultMCPConfig()
 	var raw string
 	err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = ?`, mcpConfigMetaKey).Scan(&raw)
-	if err != nil || strings.TrimSpace(raw) == "" {
+	if errors.Is(err, sql.ErrNoRows) {
 		return cfg, nil
 	}
-	var saved persistedMCPConfig
-	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+	if err != nil {
+		return cfg, err
+	}
+	if strings.TrimSpace(raw) == "" {
 		return cfg, nil
+	}
+	// 预填默认值再反序列化，避免未来新增默认 true 的安全开关在旧配置中被置为 false
+	saved := persistedMCPConfig{
+		Enabled:      cfg.Enabled,
+		Port:         cfg.Port,
+		PIIRedaction: cfg.PIIRedaction,
+		Permissions:  cfg.Permissions,
+	}
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return cfg, fmt.Errorf("解析 MCP 配置失败：%w", err)
 	}
 	cfg.Enabled = saved.Enabled
 	if saved.Port >= mcpMinPort && saved.Port <= mcpMaxPort {
@@ -240,8 +253,8 @@ func (s *MailStore) AppendMCPAuditLog(entry MCPAuditLog) error {
 	entry.ClientName = sanitizeAuditText(entry.ClientName, 64)
 	entry.Method = sanitizeAuditText(entry.Method, 64)
 	entry.ToolName = sanitizeAuditText(entry.ToolName, 64)
-	entry.TargetSummary = sanitizeAuditText(entry.TargetSummary, mcpMaxAuditFieldRunes)
-	entry.Reason = sanitizeAuditText(entry.Reason, 120)
+	entry.TargetSummary = sanitizeAuditText(redactPIIForMCP(entry.TargetSummary), mcpMaxAuditFieldRunes)
+	entry.Reason = sanitizeAuditText(redactPIIForMCP(entry.Reason), 120)
 	if entry.Status != "allowed" && entry.Status != "blocked" && entry.Status != "error" {
 		entry.Status = "error"
 	}

@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,8 +37,9 @@ type mcpSession struct {
 }
 
 // mcpServerRuntime 管理本机 127.0.0.1 Streamable HTTP MCP 监听实例。
-// 独立持有 mu，严禁在持有 mu 时调用 store.mu 或执行阻塞 I/O。
+// 锁序严格为：opMu（串行化启停/端口切换/密钥轮换）-> mu（保护内存状态），绝不与 store.mu 交叉嵌套。
 type mcpServerRuntime struct {
+	opMu       sync.Mutex
 	mu         sync.Mutex
 	server     *http.Server
 	listener   net.Listener
@@ -82,8 +84,12 @@ func isLoopbackHostHeader(rawHost string) bool {
 		return false
 	}
 	if strings.Contains(h, ":") {
-		host, _, err := net.SplitHostPort(h)
-		if err != nil {
+		host, portStr, err := net.SplitHostPort(h)
+		if err != nil || portStr == "" {
+			return false
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
 			return false
 		}
 		h = host
@@ -105,22 +111,29 @@ func (rt *mcpServerRuntime) getToken() string {
 	return rt.token
 }
 
-func (rt *mcpServerRuntime) setToken(tok string) {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	rt.token = strings.TrimSpace(tok)
-}
-
 func (rt *mcpServerRuntime) snapshot() (running bool, listenAddr, lastError string) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	return rt.server != nil, rt.listenAddr, rt.lastError
 }
 
-func (rt *mcpServerRuntime) registerSession(clientName string) string {
+func (rt *mcpServerRuntime) setTokenAndClearSessions(tok string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.token = strings.TrimSpace(tok)
+	rt.sessions = make(map[string]mcpSession)
+}
+
+func (rt *mcpServerRuntime) registerSession(clientName string) (string, error) {
 	var raw [16]byte
-	_, _ = rand.Read(raw[:])
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
 	id := hex.EncodeToString(raw[:])
+	safeName := sanitizeAuditText(clientName, 64)
+	if safeName == "" {
+		safeName = "mcp-client"
+	}
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -140,12 +153,8 @@ func (rt *mcpServerRuntime) registerSession(clientName string) string {
 			delete(rt.sessions, oldestID)
 		}
 	}
-	name := strings.TrimSpace(clientName)
-	if name == "" {
-		name = "mcp-client"
-	}
-	rt.sessions[id] = mcpSession{clientName: name, lastSeen: time.Now()}
-	return id
+	rt.sessions[id] = mcpSession{clientName: safeName, lastSeen: time.Now()}
+	return id, nil
 }
 
 func (rt *mcpServerRuntime) lookupSessionClient(sessionID string) string {
@@ -174,7 +183,10 @@ func (s *MailService) StartLocalMCPOnStartup() {
 	if err != nil || !cfg.Enabled {
 		return
 	}
-	if _, err := s.applyMCPServerState(cfg); err != nil {
+	rt := s.mcpState()
+	rt.opMu.Lock()
+	defer rt.opMu.Unlock()
+	if _, err := s.applyMCPServerStateLocked(cfg); err != nil {
 		log.Printf("[MCP] 启动失败：%v", err)
 	}
 }
@@ -200,13 +212,32 @@ func (s *MailService) ensureMCPToken() (string, error) {
 	return tok, nil
 }
 
-func (s *MailService) applyMCPServerState(cfg MCPConfig) (string, error) {
+func shutdownMCPHTTPServer(srv *http.Server, ln net.Listener) {
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := srv.Shutdown(ctx)
+		cancel()
+		// 超过宽限期强制关闭残留长连接，防止退出时打到已关闭的 store
+		if err != nil {
+			_ = srv.Close()
+		}
+		return
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+// applyMCPServerStateLocked 在调用方持有 rt.opMu 时原子切换监听状态；
+// 若目标端口监听失败，保持旧监听完全不动并返回错误。
+func (s *MailService) applyMCPServerStateLocked(cfg MCPConfig) (string, error) {
 	rt := s.mcpState()
 	if !cfg.Enabled {
-		s.stopMCPServer()
+		oldSrv, oldLn := s.detachMCPServerLocked()
 		rt.mu.Lock()
 		rt.lastError = ""
 		rt.mu.Unlock()
+		shutdownMCPHTTPServer(oldSrv, oldLn)
 		return "", nil
 	}
 
@@ -218,7 +249,7 @@ func (s *MailService) applyMCPServerState(cfg MCPConfig) (string, error) {
 		return "", err
 	}
 
-	// 若已在同一端口运行，仅热更新 Token，避免中断现有监听
+	// 若已在同一端口运行，仅热更新内存 Token，避免中断监听
 	rt.mu.Lock()
 	if rt.server != nil && rt.port == cfg.Port {
 		rt.token = tok
@@ -229,9 +260,7 @@ func (s *MailService) applyMCPServerState(cfg MCPConfig) (string, error) {
 	}
 	rt.mu.Unlock()
 
-	s.stopMCPServer()
-
-	// 严禁绑定 0.0.0.0，硬编码回环地址 127.0.0.1
+	// 先绑定新端口，确认可用后再关闭旧服务，确保失败时旧健康服务不受影响
 	addr := fmt.Sprintf("%s:%d", mcpLoopbackHost, cfg.Port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -258,14 +287,8 @@ func (s *MailService) applyMCPServerState(cfg MCPConfig) (string, error) {
 		actualPort = tcpAddr.Port
 	}
 
-	rt.mu.Lock()
-	rt.server = srv
-	rt.listener = ln
-	rt.listenAddr = actualAddr
-	rt.port = actualPort
-	rt.token = tok
-	rt.lastError = ""
-	rt.mu.Unlock()
+	oldSrv, oldLn := s.replaceMCPServerLocked(srv, ln, actualAddr, actualPort, tok)
+	shutdownMCPHTTPServer(oldSrv, oldLn)
 
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -284,9 +307,10 @@ func (s *MailService) applyMCPServerState(cfg MCPConfig) (string, error) {
 	return actualAddr, nil
 }
 
-func (s *MailService) stopMCPServer() {
+func (s *MailService) detachMCPServerLocked() (*http.Server, net.Listener) {
 	rt := s.mcpState()
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	srv := rt.server
 	ln := rt.listener
 	rt.server = nil
@@ -294,15 +318,31 @@ func (s *MailService) stopMCPServer() {
 	rt.listenAddr = ""
 	rt.port = 0
 	rt.sessions = make(map[string]mcpSession)
-	rt.mu.Unlock()
+	return srv, ln
+}
 
-	if srv != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = srv.Shutdown(ctx)
-		cancel()
-	} else if ln != nil {
-		_ = ln.Close()
-	}
+func (s *MailService) replaceMCPServerLocked(srv *http.Server, ln net.Listener, addr string, port int, tok string) (*http.Server, net.Listener) {
+	rt := s.mcpState()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	oldSrv := rt.server
+	oldLn := rt.listener
+	rt.server = srv
+	rt.listener = ln
+	rt.listenAddr = addr
+	rt.port = port
+	rt.token = tok
+	rt.lastError = ""
+	rt.sessions = make(map[string]mcpSession)
+	return oldSrv, oldLn
+}
+
+func (s *MailService) stopMCPServer() {
+	rt := s.mcpState()
+	rt.opMu.Lock()
+	oldSrv, oldLn := s.detachMCPServerLocked()
+	rt.opMu.Unlock()
+	shutdownMCPHTTPServer(oldSrv, oldLn)
 }
 
 func writeJSONRPC(w http.ResponseWriter, statusCode int, payload jsonRPCResponse) {
@@ -336,16 +376,16 @@ func (s *MailService) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 护栏 1：Host 校验（防 DNS Rebinding）
+	// 护栏 1：Host 校验（防 DNS Rebinding，严格校验端口合法性）
 	if !isLoopbackHostHeader(r.Host) {
 		s.recordMCPAudit("unknown", "http", "", r.Host, "blocked", "host_rejected", start)
 		http.Error(w, "Forbidden: invalid Host header", http.StatusForbidden)
 		return
 	}
 
-	// 护栏 2：拒绝携带浏览器 Origin 头的跨站请求
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		s.recordMCPAudit("unknown", "http", "", origin, "blocked", "origin_rejected", start)
+	// 护栏 2：拒绝任意携带 Origin 头的跨站请求（含纯空白或 Origin: null）
+	if len(r.Header.Values("Origin")) > 0 {
+		s.recordMCPAudit("unknown", "http", "", strings.Join(r.Header.Values("Origin"), ","), "blocked", "origin_rejected", start)
 		http.Error(w, "Forbidden: browser Origin header not allowed", http.StatusForbidden)
 		return
 	}
@@ -408,7 +448,16 @@ func (s *MailService) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 		if !mcpSupportedProtocols[proto] {
 			proto = "2025-03-26"
 		}
-		sid := s.mcpState().registerSession(params.ClientInfo.Name)
+		sid, err := s.mcpState().registerSession(params.ClientInfo.Name)
+		if err != nil {
+			s.recordMCPAudit(params.ClientInfo.Name, "initialize", "", "session", "error", "session_init_failed", start)
+			writeJSONRPC(w, http.StatusInternalServerError, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &jsonRPCError{Code: -32603, Message: "初始化会话失败"},
+			})
+			return
+		}
 		w.Header().Set("Mcp-Session-Id", sid)
 		s.recordMCPAudit(params.ClientInfo.Name, "initialize", "", "session", "allowed", "", start)
 		writeJSONRPC(w, http.StatusOK, jsonRPCResponse{
@@ -475,7 +524,7 @@ func (s *MailService) handleMCPHTTP(w http.ResponseWriter, r *http.Request) {
 					{
 						"uri":         "aura://today/briefing",
 						"name":        "今日聚焦态势简报",
-						"description": "已授权邮箱账号的今日未读、待行动与超期跟进态势（已脱敏）",
+						"description": "已授权邮箱账号的待你行动、超期跟进与未读态势（排除归档/稍后/敏感 HR 邮件，已脱敏）",
 						"mimeType":    "application/json",
 					},
 				},
