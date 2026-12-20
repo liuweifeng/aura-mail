@@ -571,6 +571,9 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 		}
 	}
 
+	if parentCtx.Err() != nil {
+		return
+	}
 	if len(newlyArrived) > 0 {
 		_ = MailUpdated.Broadcast("background-sync")
 		s.notifyNewMessages(newlyArrived, false)

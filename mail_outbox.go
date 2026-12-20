@@ -31,7 +31,7 @@ const (
 )
 
 var (
-	outboxURLQueryRe  = regexp.MustCompile(`(?i)((?:https?://[^\s?]+|(?:^|[\s"'<>])/[A-Za-z0-9._~/%-]+))\?[^\s"'<>]*`)
+	outboxURLQueryRe  = regexp.MustCompile(`(?i)((?:https?://[^\s?]+|(?:^|[\s"'<>=:(\[{])/[A-Za-z0-9._~/%-]+))\?[^\s"'<>]*`)
 	outboxControlWSRe = regexp.MustCompile(`[\x00-\x1f\x7f]+`)
 )
 
@@ -49,7 +49,9 @@ type PendingStatusWrite struct {
 }
 
 type outboxBoolPayload struct {
-	Value bool `json:"value"`
+	Value     bool `json:"value"`
+	BaseKnown bool `json:"baseKnown,omitempty"`
+	BaseValue bool `json:"baseValue,omitempty"`
 }
 
 // outboxCategoriesPayload 额外记录待删除的历史标签集合，确保 IMAP 连续离线改分类时不会漏删旧标签。
@@ -135,12 +137,44 @@ func encodeOutboxBool(val bool) string {
 	return string(b)
 }
 
-func decodeOutboxBool(raw string) (bool, error) {
+func encodeOutboxRead(val, baseVal bool) string {
+	b, _ := json.Marshal(outboxBoolPayload{Value: val, BaseKnown: true, BaseValue: baseVal})
+	return string(b)
+}
+
+func decodeOutboxBoolPayload(raw string) (outboxBoolPayload, error) {
 	var p outboxBoolPayload
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return outboxBoolPayload{}, err
+	}
+	return p, nil
+}
+
+func decodeOutboxBool(raw string) (bool, error) {
+	p, err := decodeOutboxBoolPayload(raw)
+	if err != nil {
 		return false, err
 	}
 	return p.Value, nil
+}
+
+// mergeOutboxReadPayload 合并连续离线 read 变更时保留首次入队的基准状态 BaseValue，
+// 使未读→已读→未读等往返切换在 SyncAccount 校准未读计数时精准抵消为 delta=0。
+func mergeOutboxReadPayload(existingRaw, incomingRaw string) string {
+	next, err := decodeOutboxBoolPayload(incomingRaw)
+	if err != nil {
+		return incomingRaw
+	}
+	old, err := decodeOutboxBoolPayload(existingRaw)
+	if err != nil {
+		return incomingRaw
+	}
+	if old.BaseKnown {
+		next.BaseKnown = true
+		next.BaseValue = old.BaseValue
+	}
+	b, _ := json.Marshal(next)
+	return string(b)
 }
 
 func encodeOutboxCategories(clean, removed []string) string {
@@ -336,6 +370,8 @@ func (s *MailStore) UpsertPendingStatusWrite(accountID, messageID, field, payloa
 		finalPayload := payloadJSON
 		if field == outboxFieldCategories {
 			finalPayload = mergeOutboxCategoriesPayload(oldPayload, payloadJSON)
+		} else if field == outboxFieldRead {
+			finalPayload = mergeOutboxReadPayload(oldPayload, payloadJSON)
 		}
 		newRev := oldRev + 1
 		_, uErr := s.db.Exec(
@@ -377,6 +413,8 @@ func (s *MailStore) UpdatePendingStatusWriteIfExists(accountID, messageID, field
 	finalPayload := payloadJSON
 	if field == outboxFieldCategories {
 		finalPayload = mergeOutboxCategoriesPayload(oldPayload, payloadJSON)
+	} else if field == outboxFieldRead {
+		finalPayload = mergeOutboxReadPayload(oldPayload, payloadJSON)
 	}
 	newRev := oldRev + 1
 	_, uErr := s.db.Exec(
@@ -451,7 +489,7 @@ func (s *MailStore) HasDuePendingStatusWrites(nowMs int64) bool {
 	defer s.mu.Unlock()
 	var exists int
 	_ = s.db.QueryRow(
-			`SELECT EXISTS(
+		`SELECT EXISTS(
 				SELECT 1 FROM pending_status_writes p
 				JOIN accounts a ON a.id = p.account_id
 				WHERE a.paused = 0 AND a.read_only_mode = 0 AND p.next_retry_at <= ?
@@ -673,9 +711,32 @@ func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, acco
 	return restoredRead
 }
 
+// pendingReadUnreadDelta 计算单条待同步 read 项相对于服务器/入队前基准的未读计数差值。
+// 往返切换（base == want）或多端已同步（serverSeen == want）均返回 0。
+func pendingReadUnreadDelta(payload outboxBoolPayload, serverSeen map[string]bool, messageID string) int {
+	if serverSeen != nil {
+		if seen, ok := serverSeen[messageID]; ok {
+			if seen == payload.Value {
+				return 0
+			}
+			if payload.Value {
+				return -1
+			}
+			return 1
+		}
+	}
+	if payload.BaseKnown && payload.BaseValue == payload.Value {
+		return 0
+	}
+	if payload.Value {
+		return -1
+	}
+	return 1
+}
+
 // applyPendingReadDeltaToFolderUnreadCount 仅在服务器统计刚刚覆写了 folder.unread_count 时调用一次，
-// 根据该目录下未归档的待同步 read 队列项修正目录未读计数（涵盖非首页邮件且绝不重复扣减）。
-func (s *MailService) applyPendingReadDeltaToFolderUnreadCount(store *MailStore, accountID, folderID string) {
+// 根据该目录下未归档的待同步 read 队列项校准差值（持细粒度锁复核 revision，优先使用 serverSeen 避免往返/多端漂移）。
+func (s *MailService) applyPendingReadDeltaToFolderUnreadCount(store *MailStore, accountID, folderID string, serverSeen map[string]bool) {
 	if store == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(folderID) == "" {
 		return
 	}
@@ -688,19 +749,22 @@ func (s *MailService) applyPendingReadDeltaToFolderUnreadCount(store *MailStore,
 		if item.Field != outboxFieldRead {
 			continue
 		}
-		wantRead, dErr := decodeOutboxBool(item.PayloadJSON)
-		if dErr != nil {
+		unlockItem, locked := s.tryLockStatusWrite(item.MessageID, item.Field)
+		if !locked {
 			continue
 		}
-		cur, gErr := store.GetMessageSummary(item.MessageID)
-		if gErr != nil || cur.LocalArchived {
+		curRev, exists := store.GetPendingStatusWriteRevision(item.MessageID, item.Field)
+		if !exists || curRev != item.Revision {
+			unlockItem()
 			continue
 		}
-		if wantRead {
-			delta--
-		} else {
-			delta++
+		payload, dErr := decodeOutboxBoolPayload(item.PayloadJSON)
+		if dErr == nil {
+			if cur, gErr := store.GetMessageSummary(item.MessageID); gErr == nil && !cur.LocalArchived {
+				delta += pendingReadUnreadDelta(payload, serverSeen, item.MessageID)
+			}
 		}
+		unlockItem()
 	}
 	if delta != 0 {
 		store.AdjustFolderUnreadDelta(folderID, delta)
@@ -721,19 +785,24 @@ func (s *MailService) applyPendingReadDeltaToAccountFolders(store *MailStore, ac
 		if item.Field != outboxFieldRead {
 			continue
 		}
-		wantRead, dErr := decodeOutboxBool(item.PayloadJSON)
-		if dErr != nil {
+		unlockItem, locked := s.tryLockStatusWrite(item.MessageID, item.Field)
+		if !locked {
 			continue
 		}
-		cur, gErr := store.GetMessageSummary(item.MessageID)
-		if gErr != nil || cur.LocalArchived || cur.FolderID == "" {
+		curRev, exists := store.GetPendingStatusWriteRevision(item.MessageID, item.Field)
+		if !exists || curRev != item.Revision {
+			unlockItem()
 			continue
 		}
-		if wantRead {
-			deltas[cur.FolderID]--
-		} else {
-			deltas[cur.FolderID]++
+		payload, dErr := decodeOutboxBoolPayload(item.PayloadJSON)
+		if dErr == nil {
+			if cur, gErr := store.GetMessageSummary(item.MessageID); gErr == nil && !cur.LocalArchived && cur.FolderID != "" {
+				if d := pendingReadUnreadDelta(payload, nil, item.MessageID); d != 0 {
+					deltas[cur.FolderID] += d
+				}
+			}
 		}
+		unlockItem()
 	}
 	for fid, delta := range deltas {
 		if delta != 0 {

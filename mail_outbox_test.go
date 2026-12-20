@@ -124,14 +124,14 @@ func TestOutboxOfflineQueueAndAutoFlushOnSync(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"value": []map[string]any{
 					{
-						"id":                 "m-1",
-						"subject":            "离线写回闭环测试",
-						"from":               map[string]any{"emailAddress": map[string]any{"name": "同事", "address": "peer@example.test"}},
-						"receivedDateTime":   "2026-12-20T08:00:00Z",
-						"isRead":             sr,
-						"flag":               map[string]any{"flagStatus": sf},
-						"categories":         sc,
-						"bodyPreview":        "测试弱网离线写回",
+						"id":               "m-1",
+						"subject":          "离线写回闭环测试",
+						"from":             map[string]any{"emailAddress": map[string]any{"name": "同事", "address": "peer@example.test"}},
+						"receivedDateTime": "2026-12-20T08:00:00Z",
+						"isRead":           sr,
+						"flag":             map[string]any{"flagStatus": sf},
+						"categories":       sc,
+						"bodyPreview":      "测试弱网离线写回",
 					},
 				},
 			})
@@ -600,7 +600,7 @@ func TestOutboxErrorClassificationSanitizeAndBackoffWindow(t *testing.T) {
 	}
 
 	// 2. 错误脱敏：剥离绝对/相对路径 URL query 参数与控制字符
-	raw := errors.New("POST https://mail.example.test/Microsoft-Server-ActiveSync?Cmd=Sync&User=alice%40example.test&DeviceId=DEV123\n\x1bfailed /Microsoft-Server-ActiveSync?User=bob&DeviceId=DEV456")
+	raw := errors.New("POST https://mail.example.test/Microsoft-Server-ActiveSync?Cmd=Sync&User=alice%40example.test&DeviceId=DEV123\n\x1bfailed path=/Microsoft-Server-ActiveSync?User=bob&DeviceId=DEV456")
 	cleaned := sanitizeOutboxError(raw)
 	if strings.Contains(cleaned, "alice") || strings.Contains(cleaned, "bob") || strings.Contains(cleaned, "DEV123") || strings.Contains(cleaned, "DEV456") || strings.Contains(cleaned, "\n") || strings.Contains(cleaned, "\x1b") {
 		t.Fatalf("错误脱敏不完整：%q", cleaned)
@@ -790,6 +790,20 @@ func TestOutboxUnreadCountNoDoubleDecrementAndFingerprintColumns(t *testing.T) {
 	unlock()
 	if cur, _ := store.GetMessageSummary(u1); cur.IsRead {
 		t.Fatalf("细粒度锁占用期间 restorePendingStatusWritesForFolder 不得覆盖本地值")
+	}
+
+	// 4. 往返切换（未读 -> 已读 -> 未读）后 BaseValue 仍为 false，SyncAccount 校准 delta 应为 0（绝不虚增为 3）
+	_ = svc.SetMessageRead(ctx, u1, false)
+	if _, err := svc.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("往返切换后 SyncAccount 失败：%v", err)
+	}
+	if unread := store.GetInboxUnreadCount(); unread != 2 {
+		t.Fatalf("往返切换回到未读后 SyncAccount 未读数应保持 2，实际 %d", unread)
+	}
+
+	// 5. 多端已同步时（serverSeen == wantRead），pendingReadUnreadDelta 应返回 0
+	if d := pendingReadUnreadDelta(outboxBoolPayload{Value: true, BaseKnown: true, BaseValue: false}, map[string]bool{"m-x": true}, "m-x"); d != 0 {
+		t.Fatalf("serverSeen 已与目标值一致时 delta 应为 0，实际 %d", d)
 	}
 }
 

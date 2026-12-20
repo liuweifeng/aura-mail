@@ -632,7 +632,7 @@ func (s *MailService) SetMessageRead(ctx context.Context, messageID string, isRe
 	if acc.ReadOnlyMode || acc.Paused {
 		return nil
 	}
-	payload := encodeOutboxBool(isRead)
+	payload := encodeOutboxRead(isRead, prevSummary.IsRead)
 	preRev, _, hasPre, preErr := store.UpdatePendingStatusWriteIfExists(acc.ID, messageID, outboxFieldRead, payload, s.outboxNow().UnixMilli())
 	secret, err := s.resolveValidSecret(ctx, acc)
 	if err != nil {

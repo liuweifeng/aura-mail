@@ -97,8 +97,9 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 		return SyncResult{}, sErr
 	}
 	folders = alignFoldersToStoredIDs(storedFolders, folders)
-	// 非 EAS 的 Graph/EWS 全量目录同步刚以服务器统计覆写 unread_count，此处一次性按未同步 read 队列校准差值（含非首页邮件）
-	if !viaEAS && (acc.Provider == ProviderExchangeGraph || acc.Provider == ProviderExchangeEWS) {
+	// 非 EAS 的 Graph/EWS/IMAP 全量目录同步刚以服务器统计覆写各目录 unread_count（含非 primary 目录），
+	// 此处一次性按未同步 read 队列校准差值（后续 IMAP primary 文件夹会先 SetFolderCounts 覆写再按 serverSeen 校准一次）
+	if !viaEAS && (acc.Provider == ProviderExchangeGraph || acc.Provider == ProviderExchangeEWS || acc.Provider == ProviderIMAP) {
 		s.applyPendingReadDeltaToAccountFolders(store, acc.ID)
 	}
 
@@ -964,7 +965,7 @@ func (s *MailService) syncEASFolderFirstPageLocked(
 		}
 	}
 	s.restoreLocalReadOverEASTargets(store, localRead)
-	// restorePendingStatusWritesForFolder 已在 read 实际变化时按差值调整未读数；
+	// restorePendingStatusWritesForFolder 仅恢复本地行状态且不调整 unread_count；
 	// 此处不强行 RecalculateFolderUnreadCount，避免自愈刷新目录快照时误改非全量目录的未读计数。
 	s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID)
 	s.restorePureEASMessageServerIDs(store, acc, folder, page.Messages, inserted, stored, pinnedRows)

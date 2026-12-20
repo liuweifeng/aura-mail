@@ -294,6 +294,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 	}
 
 	// 2) 标志对齐与消失回收：快照范围内（UID >= FromUID）不再存活的本地邮件已被其他客户端删除或移走
+	serverSeen := make(map[string]bool, len(refs))
 	for _, ref := range refs {
 		v, uid, _, ok := parseIMAPRemoteID(ref.RemoteID)
 		if !ok || v != res.UIDValidity {
@@ -307,6 +308,7 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 			}
 			continue
 		}
+		serverSeen[ref.ID] = state.Seen
 		readDiff := state.Seen != ref.IsRead
 		// 只读保护模式下本地星标不回写服务器，因此只补星标、不让服务器状态把本地星标冲掉
 		starDiff := state.Flagged != ref.Starred && (state.Flagged || !acc.ReadOnlyMode)
@@ -321,10 +323,10 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		}
 	}
 
-	// 3) 未读数直接采用服务器统计后立即按待同步 read 队列校准一次差值，随后在广播前先恢复本地状态避免界面闪烁
+	// 3) 未读数直接采用服务器统计后立即按 serverSeen + 待同步 read 队列校准一次差值，随后在广播前先恢复本地状态避免界面闪烁
 	if beforeUID == 0 && res.UnseenKnown {
 		store.SetFolderCounts(folder.ID, res.Unseen, res.Total)
-		s.applyPendingReadDeltaToFolderUnreadCount(store, acc.ID, folder.ID)
+		s.applyPendingReadDeltaToFolderUnreadCount(store, acc.ID, folder.ID, serverSeen)
 	}
 	if s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID) {
 		changed = true
