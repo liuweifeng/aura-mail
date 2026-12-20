@@ -321,9 +321,10 @@ func (s *MailService) syncIMAPFolderPageLocked(ctx context.Context, store *MailS
 		}
 	}
 
-	// 3) 未读数直接采用服务器统计，随后在广播前先恢复待同步队列中的本地状态与未读差值，避免界面闪烁
+	// 3) 未读数直接采用服务器统计后立即按待同步 read 队列校准一次差值，随后在广播前先恢复本地状态避免界面闪烁
 	if beforeUID == 0 && res.UnseenKnown {
 		store.SetFolderCounts(folder.ID, res.Unseen, res.Total)
+		s.applyPendingReadDeltaToFolderUnreadCount(store, acc.ID, folder.ID)
 	}
 	if s.restorePendingStatusWritesForFolder(store, acc.ID, folder.ID) {
 		changed = true

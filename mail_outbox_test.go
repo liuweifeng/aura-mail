@@ -547,7 +547,13 @@ func TestOutboxConcurrencyNoOverwriteAndMidBatchReadOnly(t *testing.T) {
 	go func() {
 		done <- svc.flushPendingStatusWrites(context.Background(), acc.ID)
 	}()
-	<-started
+	select {
+	case <-started:
+	case n := <-done:
+		t.Fatalf("flush 在发出首个 PATCH 前提前结束：%d", n)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("等待首个 PATCH 请求超时")
+	}
 
 	// 中途开启只读保护锁：应立即清空队列并阻止 mr-2 发出远端请求
 	if _, err := svc.UpdateAccountProfile(UpdateAccountProfileInput{AccountID: acc.ID, Label: "并发", ReadOnlyMode: true}); err != nil {
@@ -593,11 +599,14 @@ func TestOutboxErrorClassificationSanitizeAndBackoffWindow(t *testing.T) {
 		t.Fatalf("HTTP 403 应为不可重试错误")
 	}
 
-	// 2. 错误脱敏：剥离 URL query 参数与换行符
-	raw := errors.New("POST https://mail.example.test/Microsoft-Server-ActiveSync?Cmd=Sync&User=alice%40example.test&DeviceId=DEV123\nfailed")
+	// 2. 错误脱敏：剥离绝对/相对路径 URL query 参数与控制字符
+	raw := errors.New("POST https://mail.example.test/Microsoft-Server-ActiveSync?Cmd=Sync&User=alice%40example.test&DeviceId=DEV123\n\x1bfailed /Microsoft-Server-ActiveSync?User=bob&DeviceId=DEV456")
 	cleaned := sanitizeOutboxError(raw)
-	if strings.Contains(cleaned, "alice") || strings.Contains(cleaned, "DEV123") || strings.Contains(cleaned, "\n") {
+	if strings.Contains(cleaned, "alice") || strings.Contains(cleaned, "bob") || strings.Contains(cleaned, "DEV123") || strings.Contains(cleaned, "DEV456") || strings.Contains(cleaned, "\n") || strings.Contains(cleaned, "\x1b") {
 		t.Fatalf("错误脱敏不完整：%q", cleaned)
+	}
+	if isRetryableStatusWriteError(errors.New("资源不存在（404）")) {
+		t.Fatalf("中文括号（404）应为不可重试错误")
 	}
 
 	// 3. 验证未到期不重试 & resolveValidSecret 失败推进退避不形成 IPC 风暴
@@ -672,6 +681,115 @@ func TestOutboxIMAPOnlineMergeCaseFoldAndIdleProtection(t *testing.T) {
 	}
 	if !imapTestServerMessages(t, imapSrv, "INBOX")["<cat-case-1@example.test>"].IsRead {
 		t.Fatalf("IMAP IDLE 后应自动补写已读状态到服务器")
+	}
+}
+
+func TestOutboxUnreadCountNoDoubleDecrementAndFingerprintColumns(t *testing.T) {
+	// 1. 2 封未读 + SyncFolder 拉回旧状态：绝不双重扣减未读数；SyncAccount 覆写服务器统计后精准校准（含非首页）
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/mailFolders") && !strings.Contains(r.URL.Path, "/messages"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"id": "inbox-1", "displayName": "收件箱", "unreadItemCount": 2, "totalItemCount": 2, "wellKnownName": "inbox"},
+				},
+			})
+		case r.Method == http.MethodPatch:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case strings.Contains(r.URL.Path, "/messages"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"id": "u-1", "subject": "未读1", "from": map[string]any{"emailAddress": map[string]any{"address": "a@example.test"}}, "receivedDateTime": "2026-12-20T08:00:00Z", "isRead": false},
+					{"id": "u-2", "subject": "未读2", "from": map[string]any{"emailAddress": map[string]any{"address": "b@example.test"}}, "receivedDateTime": "2026-12-20T08:01:00Z", "isRead": false},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	store, _ := openMailStore(t.TempDir())
+	defer store.Close()
+	creds := newCredentialStoreWithBackend(newMemorySecretBackend())
+	acc := Account{ID: "acc-unread-guard", Label: "未读保护", Email: "me@example.test", Provider: ProviderExchangeGraph, Endpoint: srv.URL, AuthMode: "oauth"}
+	_ = store.UpsertAccount(acc)
+	_ = creds.SaveAccountSecret(acc.ID, AccountSecret{AuthMode: "oauth", AccessToken: "tok"})
+	svc := &MailService{store: store, creds: creds, graphClient: newGraphClient(srv.Client())}
+	ctx := context.Background()
+
+	if _, err := svc.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("首次 SyncAccount 失败：%v", err)
+	}
+	if unread := store.GetInboxUnreadCount(); unread != 2 {
+		t.Fatalf("首次同步后应为 2 封未读，实际 %d", unread)
+	}
+	msgs, _ := svc.ListMessages(MessageListQuery{AccountID: acc.ID, View: "inbox"})
+	u1 := msgs[0].ID
+	if msgs[0].RemoteID != "u-1" {
+		u1 = msgs[1].ID
+	}
+	// 离线标 1 封已读：本地未读数变为 1
+	_ = svc.SetMessageRead(ctx, u1, true)
+	if unread := store.GetInboxUnreadCount(); unread != 1 {
+		t.Fatalf("离线标 1 封已读后未读数应为 1，实际 %d", unread)
+	}
+	// SyncFolder 拉回服务器旧状态（未覆写 folders.unread_count）：不得双重扣减为 0
+	folders, _ := store.ListFolders(acc.ID)
+	if _, err := svc.SyncFolder(ctx, acc.ID, folders[0].ID); err != nil {
+		t.Fatalf("SyncFolder 失败：%v", err)
+	}
+	if unread := store.GetInboxUnreadCount(); unread != 1 {
+		t.Fatalf("SyncFolder 不得将未读数双重扣减，预期 1，实际 %d", unread)
+	}
+	// SyncAccount 以服务器旧统计 2 覆写 unread_count 后按待同步队列校准回 1
+	if _, err := svc.SyncAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("二次 SyncAccount 失败：%v", err)
+	}
+	if unread := store.GetInboxUnreadCount(); unread != 1 {
+		t.Fatalf("SyncAccount 覆写服务器旧未读数后应按队列校准为 1，实际 %d", unread)
+	}
+
+	// 2. 回归 ListFolderEASLocalReadRows 5 个指纹列：3s 内同发件人同主题但 To/Message-ID 不同绝不误标已读
+	baseTime := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	easFld := Folder{ID: "fld-eas-fp", AccountID: acc.ID, RemoteID: "eas-inbox", EASRemoteID: "17", DisplayName: "收件箱", FolderType: "inbox"}
+	_ = store.UpsertFolders([]Folder{easFld})
+	m1 := MessageSummary{
+		ID:                "eas-fp-1",
+		AccountID:         acc.ID,
+		FolderID:          easFld.ID,
+		RemoteID:          "eas:1",
+		EASRemoteID:       "17:1",
+		Subject:           "每日报表",
+		SenderName:        "系统",
+		SenderEmail:       "bot@example.test",
+		To:                []EmailAddress{{Email: "alice@example.test"}},
+		InternetMessageID: "<report-1@example.test>",
+		ConversationGUID:  "guid-1",
+		ReceivedAt:        baseTime.UnixMilli(),
+		IsRead:            true,
+	}
+	_ = store.UpsertMessageSummariesDual([]MessageSummary{m1}, true)
+	m2Candidate := MessageSummary{
+		Subject:           "每日报表",
+		SenderName:        "系统",
+		SenderEmail:       "bot@example.test",
+		To:                []EmailAddress{{Email: "bob@example.test"}},
+		InternetMessageID: "<report-2@example.test>",
+		ConversationGUID:  "guid-2",
+		ReceivedAt:        baseTime.Add(1 * time.Second).UnixMilli(),
+		IsRead:            false,
+	}
+	if kept := svc.captureLocalReadOverEASTargets(store, acc, easFld, []MessageSummary{m2Candidate}); len(kept) != 0 {
+		t.Fatalf("To/Message-ID/ConversationGUID 不同的新未读邮件不得被误匹配为本地已读：%v", kept)
+	}
+
+	// 3. 验证 restorePendingStatusWritesForFolder 在细粒度锁被占用时跳过，不覆写用户正在写入的新值
+	unlock := svc.lockStatusWrite(u1, outboxFieldRead)
+	_ = store.MarkLocalRead(u1, false)
+	svc.restorePendingStatusWritesForFolder(store, acc.ID, folders[0].ID)
+	unlock()
+	if cur, _ := store.GetMessageSummary(u1); cur.IsRead {
+		t.Fatalf("细粒度锁占用期间 restorePendingStatusWritesForFolder 不得覆盖本地值")
 	}
 }
 

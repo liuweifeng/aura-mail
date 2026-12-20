@@ -31,8 +31,8 @@ const (
 )
 
 var (
-	outboxURLQueryRe  = regexp.MustCompile(`(https?://[^\s?]+)\?[^\s"'<>]*`)
-	outboxControlWSRe = regexp.MustCompile(`[\r\n\t]+`)
+	outboxURLQueryRe  = regexp.MustCompile(`(?i)((?:https?://[^\s?]+|(?:^|[\s"'<>])/[A-Za-z0-9._~/%-]+))\?[^\s"'<>]*`)
+	outboxControlWSRe = regexp.MustCompile(`[\x00-\x1f\x7f]+`)
 )
 
 // PendingStatusWrite 表示 SQLite 中一条待同步到服务器的幂等状态修改记录。
@@ -297,8 +297,8 @@ func isRetryableStatusWriteError(err error) bool {
 	nonRetryableMarkers := []string{
 		"http 401", "http 403", "http 404",
 		"status 401", "status 403", "status 404",
-		"（401）", "（403）", "(401)", "(403)",
-		"401 unauthorized", "403 forbidden",
+		"（401）", "（403）", "（404）", "(401)", "(403)", "(404)",
+		"401 unauthorized", "403 forbidden", "404 not found",
 		"unauthorized", "forbidden",
 		"认证失败", "凭据", "钥匙串", "token 已失效", "登录已过期",
 		"暂不支持的协议", "非法字符", "不能包含空格", "invalid character",
@@ -451,11 +451,11 @@ func (s *MailStore) HasDuePendingStatusWrites(nowMs int64) bool {
 	defer s.mu.Unlock()
 	var exists int
 	_ = s.db.QueryRow(
-		`SELECT EXISTS(
-			SELECT 1 FROM pending_status_writes p
-			JOIN accounts a ON a.id = p.account_id
-			WHERE a.paused = 0 AND p.next_retry_at <= ?
-		)`,
+			`SELECT EXISTS(
+				SELECT 1 FROM pending_status_writes p
+				JOIN accounts a ON a.id = p.account_id
+				WHERE a.paused = 0 AND a.read_only_mode = 0 AND p.next_retry_at <= ?
+			)`,
 		nowMs,
 	).Scan(&exists)
 	return exists != 0
@@ -516,12 +516,14 @@ func (s *MailStore) ListAllPendingStatusWrites(accountID string) ([]PendingStatu
 	return scanPendingStatusWrites(rows)
 }
 
-// ListFolderEASLocalReadRows 查询某目录下全部带 EAS 身份且本地已读的邮件（无 500 条限制，含已归档邮件）。
+// ListFolderEASLocalReadRows 查询某目录下全部带 EAS 身份且本地已读的邮件（无 500 条限制，含已归档邮件），
+// 并完整加载 easSummaryMatchesFingerprint 所需的全部防冲突指纹列。
 func (s *MailStore) ListFolderEASLocalReadRows(accountID, folderID string) ([]MessageSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.Query(
-		`SELECT id, subject, sender_name, sender_email, received_at, is_read, eas_remote_id
+		`SELECT id, subject, sender_name, sender_email, to_json, cc_json, received_at, is_read, eas_remote_id,
+		        conversation_id, conversation_guid, internet_message_id
 		 FROM messages
 		 WHERE account_id = ? AND folder_id = ? AND eas_remote_id != '' AND is_read = 1`,
 		accountID, folderID,
@@ -534,10 +536,16 @@ func (s *MailStore) ListFolderEASLocalReadRows(accountID, folderID string) ([]Me
 	for rows.Next() {
 		var m MessageSummary
 		var isRead int
-		var easID string
-		if err := rows.Scan(&m.ID, &m.Subject, &m.SenderName, &m.SenderEmail, &m.ReceivedAt, &isRead, &easID); err != nil {
+		var easID, toJSON, ccJSON string
+		if err := rows.Scan(
+			&m.ID, &m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON,
+			&m.ReceivedAt, &isRead, &easID,
+			&m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
+		); err != nil {
 			return nil, err
 		}
+		_ = json.Unmarshal([]byte(toJSON), &m.To)
+		_ = json.Unmarshal([]byte(ccJSON), &m.Cc)
 		m.AccountID = accountID
 		m.FolderID = folderID
 		m.IsRead = isRead != 0
@@ -609,6 +617,8 @@ func (s *MailService) recordPendingStatusWriteOutcome(
 	}
 	if hasPre {
 		_ = store.CompletePendingStatusWriteIfRevision(messageID, field, preRev)
+	} else if preErr != nil {
+		_ = store.DeletePendingStatusWrite(messageID, field)
 	}
 	if easAttempted {
 		return withEASWriteHint(syncErr)
@@ -618,8 +628,9 @@ func (s *MailService) recordPendingStatusWriteOutcome(
 
 // ---- 同步入库保护 ----
 
-// restorePendingStatusWritesForFolder 在远端元数据同步入库后，用本地待同步队列中的最新目标值覆盖服务器旧状态，
-// 并在 read 状态实际变化且未归档时联动调整 folders.unread_count。返回是否恢复了 read 字段。
+// restorePendingStatusWritesForFolder 在远端元数据同步入库后，用细粒度锁与 revision 复核保护恢复本地待同步状态。
+// 注意：本函数不修改 folders.unread_count，避免在未覆写目录计数的路径发生双重扣减或反向膨胀；
+// 仅在服务器统计刚覆写目录计数处由 applyPendingReadDelta* 精确校准一次。
 func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, accountID, folderID string) bool {
 	if store == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(folderID) == "" {
 		return false
@@ -630,23 +641,23 @@ func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, acco
 	}
 	restoredRead := false
 	for _, item := range items {
+		unlockItem, locked := s.tryLockStatusWrite(item.MessageID, item.Field)
+		if !locked {
+			continue
+		}
+		curRev, exists := store.GetPendingStatusWriteRevision(item.MessageID, item.Field)
+		if !exists || curRev != item.Revision {
+			unlockItem()
+			continue
+		}
 		switch item.Field {
 		case outboxFieldRead:
-			wantRead, dErr := decodeOutboxBool(item.PayloadJSON)
-			if dErr != nil {
-				continue
-			}
-			cur, gErr := store.GetMessageSummary(item.MessageID)
-			if gErr == nil && cur.IsRead != wantRead {
-				_ = store.MarkLocalRead(item.MessageID, wantRead)
-				if !cur.LocalArchived {
-					if wantRead {
-						store.AdjustFolderUnreadDelta(folderID, -1)
-					} else {
-						store.AdjustFolderUnreadDelta(folderID, 1)
-					}
+			if wantRead, dErr := decodeOutboxBool(item.PayloadJSON); dErr == nil {
+				cur, gErr := store.GetMessageSummary(item.MessageID)
+				if gErr == nil && cur.IsRead != wantRead {
+					_ = store.MarkLocalRead(item.MessageID, wantRead)
+					restoredRead = true
 				}
-				restoredRead = true
 			}
 		case outboxFieldStar:
 			if v, err := decodeOutboxBool(item.PayloadJSON); err == nil {
@@ -657,8 +668,78 @@ func (s *MailService) restorePendingStatusWritesForFolder(store *MailStore, acco
 				_, _ = store.UpdateMessageCategories(item.MessageID, p.Categories)
 			}
 		}
+		unlockItem()
 	}
 	return restoredRead
+}
+
+// applyPendingReadDeltaToFolderUnreadCount 仅在服务器统计刚刚覆写了 folder.unread_count 时调用一次，
+// 根据该目录下未归档的待同步 read 队列项修正目录未读计数（涵盖非首页邮件且绝不重复扣减）。
+func (s *MailService) applyPendingReadDeltaToFolderUnreadCount(store *MailStore, accountID, folderID string) {
+	if store == nil || strings.TrimSpace(accountID) == "" || strings.TrimSpace(folderID) == "" {
+		return
+	}
+	items, err := store.ListPendingStatusWritesByFolder(accountID, folderID)
+	if err != nil || len(items) == 0 {
+		return
+	}
+	delta := 0
+	for _, item := range items {
+		if item.Field != outboxFieldRead {
+			continue
+		}
+		wantRead, dErr := decodeOutboxBool(item.PayloadJSON)
+		if dErr != nil {
+			continue
+		}
+		cur, gErr := store.GetMessageSummary(item.MessageID)
+		if gErr != nil || cur.LocalArchived {
+			continue
+		}
+		if wantRead {
+			delta--
+		} else {
+			delta++
+		}
+	}
+	if delta != 0 {
+		store.AdjustFolderUnreadDelta(folderID, delta)
+	}
+}
+
+// applyPendingReadDeltaToAccountFolders 仅在 SyncAccount 的 UpsertFolders 刚以服务器统计覆写账号各目录未读数后调用一次。
+func (s *MailService) applyPendingReadDeltaToAccountFolders(store *MailStore, accountID string) {
+	if store == nil || strings.TrimSpace(accountID) == "" {
+		return
+	}
+	items, err := store.ListAllPendingStatusWrites(accountID)
+	if err != nil || len(items) == 0 {
+		return
+	}
+	deltas := make(map[string]int)
+	for _, item := range items {
+		if item.Field != outboxFieldRead {
+			continue
+		}
+		wantRead, dErr := decodeOutboxBool(item.PayloadJSON)
+		if dErr != nil {
+			continue
+		}
+		cur, gErr := store.GetMessageSummary(item.MessageID)
+		if gErr != nil || cur.LocalArchived || cur.FolderID == "" {
+			continue
+		}
+		if wantRead {
+			deltas[cur.FolderID]--
+		} else {
+			deltas[cur.FolderID]++
+		}
+	}
+	for fid, delta := range deltas {
+		if delta != 0 {
+			store.AdjustFolderUnreadDelta(fid, delta)
+		}
+	}
 }
 
 // ---- 共享的底层远端状态写回函数 ----

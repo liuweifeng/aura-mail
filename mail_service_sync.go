@@ -97,6 +97,10 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 		return SyncResult{}, sErr
 	}
 	folders = alignFoldersToStoredIDs(storedFolders, folders)
+	// 非 EAS 的 Graph/EWS 全量目录同步刚以服务器统计覆写 unread_count，此处一次性按未同步 read 队列校准差值（含非首页邮件）
+	if !viaEAS && (acc.Provider == ProviderExchangeGraph || acc.Provider == ProviderExchangeEWS) {
+		s.applyPendingReadDeltaToAccountFolders(store, acc.ID)
+	}
 
 	// 内网 EWS 通道顺带同步 Outlook/OWA 主分类颜色列表（CategoryList），失败静默忽略不阻断收信
 	if acc.Provider == ProviderExchangeEWS && !viaEAS {

@@ -459,13 +459,20 @@ func (s *MailService) StartBackgroundSync() {
 					continue
 				}
 				lastRun = now
-				s.runBackgroundPollOnce(settings)
+				s.runBackgroundPollOnceWithContext(bgCtx, settings)
 			}
 		}
 	}()
 }
 
 func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
+	s.runBackgroundPollOnceWithContext(context.Background(), settings)
+}
+
+func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context, settings SyncSettings) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if !s.bgPollMu.TryLock() {
 		return
 	}
@@ -479,12 +486,15 @@ func (s *MailService) runBackgroundPollOnce(settings SyncSettings) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
 	defer cancel()
 
 	var newlyArrived []MessageSummary
 	healedAny := false
 	for _, acc := range accounts {
+		if ctx.Err() != nil {
+			break
+		}
 		if acc.Paused {
 			continue
 		}
