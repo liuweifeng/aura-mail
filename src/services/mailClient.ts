@@ -4,6 +4,7 @@ import {
   AIConfig,
   AIDecisionPreset,
   AIDraftInput,
+  AIDraftResult,
   AIExtractedAction,
   AIIntentReply,
   AINoiseGroup,
@@ -75,6 +76,7 @@ export type {
   AIConfig,
   AIDecisionPreset,
   AIDraftInput,
+  AIDraftResult,
   AIExtractedAction,
   AIIntentReply,
   AINoiseGroup,
@@ -481,7 +483,7 @@ export const mailClient = {
     return MailService.getCachedMailTranslation(messageId);
   },
 
-  async draftWithAI(input: AIDraftInput): Promise<string> {
+  async draftWithAI(input: AIDraftInput): Promise<AIDraftResult> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中使用 AI 拟稿');
     return MailService.draftWithAI(input);
   },
