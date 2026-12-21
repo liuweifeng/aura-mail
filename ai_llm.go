@@ -97,6 +97,79 @@ type AIDraftInput struct {
 	Tone          string `json:"tone,omitempty"` // concise | warm | formal
 }
 
+// AIDraftResult 是 AI 拟稿返回的标题与正文。标题可能为空（润色时用户已有标题，或模型未给出建议）。
+type AIDraftResult struct {
+	Subject string `json:"subject"`
+	Body    string `json:"body"`
+}
+
+// maxAIDraftSubjectRunes 是 AI 建议标题的最大长度（按 rune 计，兼容中英文混排）。
+const maxAIDraftSubjectRunes = 80
+
+var (
+	aiDraftSubjectPrefixRegex = regexp.MustCompile(`(?i)^(?:主题|标题|subject)\s*[:：]\s*`)
+	aiDraftSubjectSpaceRegex  = regexp.MustCompile(`[\r\n\t]+`)
+	aiDraftSubjectQuotePairs  = [][2]string{
+		{"“", "”"}, {"「", "」"}, {"『", "』"}, {"《", "》"}, {"【", "】"}, {"[", "]"}, {"\"", "\""}, {"'", "'"},
+	}
+)
+
+// sanitizeAIDraftSubject 清洗 AI 建议标题：去首尾空白与换行、去「主题：」前缀、去包裹引号并按 rune 截断。
+// 标题为空时返回空字符串，前端据此决定是否应用，绝不覆盖用户已有标题。
+func sanitizeAIDraftSubject(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = aiDraftSubjectSpaceRegex.ReplaceAllString(s, " ")
+	s = strings.Join(strings.Fields(s), " ")
+	for {
+		prev := s
+		s = aiDraftSubjectPrefixRegex.ReplaceAllString(s, "")
+		s = strings.TrimSpace(s)
+		for _, pair := range aiDraftSubjectQuotePairs {
+			if strings.HasPrefix(s, pair[0]) && strings.HasSuffix(s, pair[1]) && len(s) >= len(pair[0])+len(pair[1])+1 {
+				s = strings.TrimSpace(s[len(pair[0]) : len(s)-len(pair[1])])
+				break
+			}
+		}
+		if s == prev {
+			break
+		}
+	}
+	if r := []rune(s); len(r) > maxAIDraftSubjectRunes {
+		s = strings.TrimSpace(string(r[:maxAIDraftSubjectRunes]))
+	}
+	return s
+}
+
+// parseAIDraftReply 解析大模型返回的 {"subject":"...","body":"..."}。
+// 优先剥离 Markdown 代码块后严格解析 JSON；无法解析的 JSON 返回明确错误而不是把半截 JSON 写进正文。
+// 对于不带 JSON 结构的纯文本（兼容未遵循 JSON 要求的模型），按既有行为回退为正文，标题留空。
+func parseAIDraftReply(raw string) (AIDraftResult, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return AIDraftResult{}, errors.New("「阅读与写信助手」未返回有效内容，请重试")
+	}
+	candidate := strings.TrimSpace(extractJSONObject(trimmed))
+	if !strings.HasPrefix(candidate, "{") {
+		// Markdown 围栏里的纯文本按代码块内正文处理，避免把 ``` 写进邮件。
+		if strings.HasPrefix(strings.TrimSpace(trimmed), "```") {
+			return AIDraftResult{Body: candidate}, nil
+		}
+		return AIDraftResult{Body: trimmed}, nil
+	}
+	var parsed struct {
+		Subject string `json:"subject"`
+		Body    string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(candidate), &parsed); err != nil {
+		return AIDraftResult{}, errors.New("AI 返回的标题与正文格式无法解析，请重试")
+	}
+	body := strings.TrimSpace(parsed.Body)
+	if body == "" {
+		return AIDraftResult{}, errors.New("AI 未生成有效邮件正文，请重试")
+	}
+	return AIDraftResult{Subject: sanitizeAIDraftSubject(parsed.Subject), Body: body}, nil
+}
+
 func toneDescription(tone string) string {
 	switch strings.ToLower(strings.TrimSpace(tone)) {
 	case "warm":
@@ -273,14 +346,15 @@ func (s *MailService) SummarizeMessageWithAI(ctx context.Context, messageID stri
 	return meta, nil
 }
 
-// DraftWithAI 调用 System 2 (DeepSeek) 根据一句话意图扩写或润色草稿（严格 Draft-Only，绝不对外发送）。
-func (s *MailService) DraftWithAI(ctx context.Context, input AIDraftInput) (string, error) {
+// DraftWithAI 调用 System 2 (DeepSeek) 根据一句话意图扩写或润色草稿，同时返回建议标题与正文
+// （严格 Draft-Only，绝不对外发送）。标题可能为空，由前端在用户标题为空时决定是否应用。
+func (s *MailService) DraftWithAI(ctx context.Context, input AIDraftInput) (AIDraftResult, error) {
 	cfg, err := s.GetAIConfig()
 	if err != nil {
-		return "", err
+		return AIDraftResult{}, err
 	}
 	if !cfg.Enabled {
-		return "", errors.New("AI 引擎当前已关闭，请在「设置 → AI 引擎」中开启")
+		return AIDraftResult{}, errors.New("AI 引擎当前已关闭，请在「设置 → AI 引擎」中开启")
 	}
 	tone := strings.TrimSpace(input.Tone)
 	if tone == "" {
@@ -290,15 +364,19 @@ func (s *MailService) DraftWithAI(ctx context.Context, input AIDraftInput) (stri
 	var sysPrompt, userPrompt string
 	if strings.EqualFold(strings.TrimSpace(input.Mode), "polish") {
 		if strings.TrimSpace(input.CurrentBody) == "" {
-			return "", errors.New("请先输入需要润色的草稿正文")
+			return AIDraftResult{}, errors.New("请先输入需要润色的草稿正文")
 		}
-		sysPrompt = fmt.Sprintf("你是 Aura Mail 邮件润色助手。请将用户的中文邮件草稿润色为「%s」的职场表达，保持原意完整、逻辑清晰。直接输出润色后的正文，不要添加主题行、解释或多余引号。", toneDescription(tone))
+		subjectRule := "用户已有邮件标题，必须原样保留原意，返回的 subject 必须为空字符串，不得改写或建议新标题。"
+		if strings.TrimSpace(input.Subject) == "" {
+			subjectRule = "用户标题为空，请根据正文给出一个合适的中文邮件标题；若无法确定可返回空字符串。"
+		}
+		sysPrompt = fmt.Sprintf("你是 Aura Mail 邮件润色助手。请将用户的中文邮件草稿润色为「%s」的职场表达，保持原意完整、逻辑清晰。%s 严格只返回 JSON 对象：{\"subject\":\"...\",\"body\":\"...\"}，不要输出 Markdown 代码块或任何解释。subject 必须是单行简洁文本（不超过 40 个汉字或等效长度），不含「主题：」前缀、引号或换行；body 只放润色后的正文，不含主题行、落款签名或多余引号。", toneDescription(tone), subjectRule)
 		userPrompt = fmt.Sprintf("邮件主题：%s\n\n待润色正文：\n%s", input.Subject, input.CurrentBody)
 	} else {
 		if strings.TrimSpace(input.Instruction) == "" {
-			return "", errors.New("请先输入一句写作意图（例如：礼貌同意并确认周三下午开会）")
+			return AIDraftResult{}, errors.New("请先输入一句写作意图（例如：礼貌同意并确认周三下午开会）")
 		}
-		sysPrompt = fmt.Sprintf("你是 Aura Mail 邮件撰稿助手。请根据用户的一句话意图与邮件上下文，生成一封「%s」的简体中文邮件正文。直接输出可发送的正文内容（不含主题行与落款签名），不要加任何解释。", toneDescription(tone))
+		sysPrompt = fmt.Sprintf("你是 Aura Mail 邮件撰稿助手。请根据用户的一句话意图与邮件上下文，生成一封「%s」的简体中文邮件，同时给出标题与正文。严格只返回 JSON 对象：{\"subject\":\"...\",\"body\":\"...\"}，不要输出 Markdown 代码块或任何解释。subject 必须是单行简洁标题（目标不超过 40 个汉字或等效长度），不含「主题：」前缀、引号、换行或多余空白；body 是可直接发送的正文，不含主题行与落款签名。", toneDescription(tone))
 		quoted := strings.TrimSpace(input.QuotedContext)
 		if len([]rune(quoted)) > 2000 {
 			quoted = string([]rune(quoted)[:2000])
@@ -307,15 +385,15 @@ func (s *MailService) DraftWithAI(ctx context.Context, input AIDraftInput) (stri
 	}
 
 	if err := s.allowLLMCall(cfg); err != nil {
-		return "", err
+		return AIDraftResult{}, err
 	}
 	llmCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	reply, _, _, err := s.callChatCompletions(llmCtx, cfg, sysPrompt, userPrompt, false, 1000)
 	if err != nil {
-		return "", s.recordLLMCallFailure(cfg, err)
+		return AIDraftResult{}, s.recordLLMCallFailure(cfg, err)
 	}
 	// 统一经持锁的 recordLLMCallSuccess 访问退避状态，不直接读 s.aiLLMBreaker
 	s.recordLLMCallSuccess()
-	return strings.TrimSpace(reply), nil
+	return parseAIDraftReply(reply)
 }

@@ -57,6 +57,12 @@ export interface AIDraftInput {
   tone?: string;
 }
 
+/** AIDraftResult 是 AI 拟稿返回的标题与正文。标题可能为空（润色时用户已有标题，或模型未给出建议）。 */
+export interface AIDraftResult {
+  subject: string;
+  body: string;
+}
+
 /** AIExtractedAction 表示从邮件正文提取出的建议日程或待办事项。 */
 export interface AIExtractedAction {
   /** calendar | task */
@@ -986,8 +992,11 @@ export const MailService = {
   deleteMessage: bind<[string], void>("MailService.DeleteMessage", (messageID: string) => [messageID]),
   /** DownloadAttachment 按需下载单个附件到本地缓存目录并返回更新后的元信息。 */
   downloadAttachment: bind<[string], AttachmentMeta>("MailService.DownloadAttachment", (attachmentID: string) => [attachmentID]),
-  /** DraftWithAI 调用 System 2 (DeepSeek) 根据一句话意图扩写或润色草稿（严格 Draft-Only，绝不对外发送）。 */
-  draftWithAI: bind<[AIDraftInput], string>("MailService.DraftWithAI", (input: AIDraftInput) => [input]),
+  /**
+   * DraftWithAI 调用 System 2 (DeepSeek) 根据一句话意图扩写或润色草稿，同时返回建议标题与正文
+   * （严格 Draft-Only，绝不对外发送）。标题可能为空，由前端在用户标题为空时决定是否应用。
+   */
+  draftWithAI: bind<[AIDraftInput], AIDraftResult>("MailService.DraftWithAI", (input: AIDraftInput) => [input]),
   /** EnableDesktopIntegration 在桌面主循环就绪后启用 macOS Dock 未读红点与系统通知联动。 */
   enableDesktopIntegration: bind<[], void>("MailService.EnableDesktopIntegration", () => []),
   /** ExportMailPDF 通过 macOS 原生保存对话框与离屏 WKWebView PrintToPDF 导出高清 A4 PDF（中文可复制可搜索）。 */

@@ -47,6 +47,7 @@ import {
   ReplyMailInput,
   SendMailInput,
 } from '../services/mailClient';
+import { aiSubjectToApply } from '../services/composeAISubject';
 import { sanitizeMailHtml } from '../utils/mailReaderTools';
 import {
   isRichHtmlSignature,
@@ -167,6 +168,9 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   // 最新正文引用：用于 AI 润色回写前确认正文仍与请求发起时一致。
   const bodyRef = useRef(body);
   bodyRef.current = body;
+  // 最新标题引用：AI 返回时重新确认标题仍为空，避免等待期间用户手动填写后被覆盖。
+  const subjectRef = useRef(subject);
+  subjectRef.current = subject;
 
   const mode = composeCtx?.mode ?? 'compose';
   const targetMessageId = composeCtx?.replyToMessageId || composeCtx?.draft?.replyToMessageId;
@@ -822,7 +826,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     setAiDrafting(true);
     setAiInlineError(null);
     try {
-      const generated = await mailClient.draftWithAI({
+      const result = await mailClient.draftWithAI({
         mode: draftMode,
         instruction: aiPrompt.trim(),
         currentBody: requestBody,
@@ -831,8 +835,12 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       });
       const sameSession =
         composeSessionRef.current === requestSession && bodyRef.current === requestBody;
-      if (generated && sameSession) {
-        setBody(generated);
+      if (result && sameSession) {
+        // 仅当返回了有效正文时才改写，避免异常结构清空用户草稿。
+        if (result.body) setBody(result.body);
+        // 标题只在用户当前仍为空时填入；已有标题、Re:/Fwd: 或等待期间手动填写都不覆盖。
+        const nextSubject = aiSubjectToApply(subjectRef.current, result.subject || '');
+        if (nextSubject) setSubject(nextSubject);
         if (draftMode === 'expand') {
           setAiPrompt('');
         }
