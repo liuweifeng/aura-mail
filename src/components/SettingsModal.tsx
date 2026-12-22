@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   CheckCircle2,
@@ -151,6 +151,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     warnExternalRecipients: true,
   });
   const [savingSendSettings, setSavingSendSettings] = useState(false);
+  const savingSendSettingsRef = useRef(false);
+  const sendSettingsTouchedRef = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -163,7 +165,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       void mailClient.getSyncSettings().then(setSyncSettings).catch(() => {});
       void mailClient.getMenuBarSettings().then(setMenuBarSettings).catch(() => {});
-      void mailClient.getSendSettings().then(setSendSettings).catch(() => {});
     } else {
       setAccessToken('');
       setEwsPassword('');
@@ -173,6 +174,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setErrorMsg(null);
     }
   }, [open, initialSection, accounts.length]);
+
+  // 单独加载发信保护开关：避免打开设置页期间账号列表刷新或晚到的首次读取覆盖用户刚切换的值
+  useEffect(() => {
+    sendSettingsTouchedRef.current = false;
+    if (!open) return;
+    let cancelled = false;
+    void mailClient
+      .getSendSettings()
+      .then((settings) => {
+        if (cancelled || sendSettingsTouchedRef.current) return;
+        setSendSettings(settings);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -375,7 +393,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const updateSendSettings = async (patch: Partial<SendSettings>) => {
-    if (savingSendSettings) return;
+    if (savingSendSettingsRef.current) return;
+    savingSendSettingsRef.current = true;
+    sendSettingsTouchedRef.current = true;
     const previous = sendSettings;
     const next = { ...sendSettings, ...patch };
     setSendSettings(next);
@@ -389,6 +409,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         err instanceof Error ? `保存发信保护设置失败：${err.message}` : '保存发信保护设置失败'
       );
     } finally {
+      savingSendSettingsRef.current = false;
       setSavingSendSettings(false);
     }
   };

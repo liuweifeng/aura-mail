@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   Bold,
@@ -48,6 +48,7 @@ import {
   SendMailInput,
 } from '../services/mailClient';
 import { aiSubjectToApply } from '../services/composeAISubject';
+import { consumeEscapeKey } from '../services/escapeKey';
 import { DEFAULT_SEND_GUARD_SETTINGS, evaluateSendGuards } from '../services/sendGuard';
 import type { SendGuardSettings, SendGuardWarning } from '../services/sendGuard';
 import { sanitizeMailHtml } from '../utils/mailReaderTools';
@@ -160,8 +161,11 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const guardReturnRef = useRef<HTMLButtonElement>(null);
+  const guardDialogRef = useRef<HTMLDivElement>(null);
   const aiPromptInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  // 发送异步锁：富文本签名转换是异步的，避免连点或确认期间重复触发真实发送
+  const sendLockRef = useRef(false);
   const lastSavedSnapshotRef = useRef<string>('');
   const draftIdRef = useRef<string>('');
   const remoteIdRef = useRef<string>('');
@@ -195,6 +199,11 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     const d = new Date(ts);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
   };
+
+  const cancelSendGuard = useCallback(() => {
+    setGuardWarnings([]);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
 
   useEffect(() => {
     if (!open) {
@@ -311,6 +320,17 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       requestAnimationFrame(() => guardReturnRef.current?.focus());
     }
   }, [guardWarnings]);
+
+  // 确认浮层打开时在捕获阶段消费 Esc：只关闭最上层提示，避免继续冒泡到 App 全局监听把撰写窗口一起关掉
+  useEffect(() => {
+    if (!open || guardWarnings.length === 0) return;
+    const onKeyDownCapture = (e: KeyboardEvent) => {
+      if (!consumeEscapeKey(e)) return;
+      cancelSendGuard();
+    };
+    window.addEventListener('keydown', onKeyDownCapture, true);
+    return () => window.removeEventListener('keydown', onKeyDownCapture, true);
+  }, [open, guardWarnings.length, cancelSendGuard]);
 
   // 若回复/转发草稿未预先附带原邮件正文，打开弹窗时按需补拉一次以便展示原文与原附件清单
   useEffect(() => {
@@ -744,13 +764,17 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   };
 
   const handleSend = async (confirmedByGuard = false) => {
-    if (sending) return;
+    if (sendLockRef.current || sending) return;
     if (!selectedAccount) {
       setErrorMsg('请先接入一个邮箱账号');
       return;
     }
     if (selectedAccount.readOnlyMode) {
       setErrorMsg('当前账号开启了只读保护模式，请先在设置中关闭只读保护');
+      return;
+    }
+    if (selectedAccount.paused) {
+      setErrorMsg('当前账号已暂停使用，请先在设置中恢复后再发送');
       return;
     }
     const toList = parseEmailList(to);
@@ -779,11 +803,17 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       return;
     }
 
+    // 仅正文实际引用的内联图片（cid:）才算内联图，不影响常规附件遗漏判断，只在提示文案中注明
+    const referencedCids = extractReferencedContentIds(body);
+    const referencedInlineImageCount = inlineImages.filter((img) =>
+      referencedCids.has(img.contentId)
+    ).length;
+
     if (!confirmedByGuard) {
       const evaluation = evaluateSendGuards({
         body,
         hasAnyAttachment,
-        hasInlineImages: inlineImages.length > 0,
+        hasInlineImages: referencedInlineImageCount > 0,
         senderEmail: selectedAccount.email || '',
         to: toList,
         cc: ccList,
@@ -797,36 +827,8 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       }
     }
 
-    // 渲染 Markdown 为兼容邮件客户端的内联样式 HTML，仅附带正文中实际引用到的内联截图
-    const mainBodyHtml = body.trim() ? renderMarkdownToEmailHTML(body) : '';
-    const referencedCids = extractReferencedContentIds(body);
-    const activeInlineAttachments: InlineAttachmentInput[] = inlineImages
-      .filter((img) => referencedCids.has(img.contentId))
-      .map(({ contentId, path, name, contentType }) => ({
-        contentId,
-        path,
-        name,
-        contentType,
-      }));
-
-    // 若账号配置了富文本签名且已勾选附带，拼接富文本 HTML 并将签名内的 data:image 自动转为标准 cid: 内联附件
-    let finalBodyText = body;
-    let bodyHtml = mainBodyHtml;
-    if (includeRichSignature && richSignatureHtml) {
-      const preparedSig = await prepareRichSignatureForSend(richSignatureHtml);
-      if (preparedSig.html) {
-        bodyHtml = `${mainBodyHtml}${preparedSig.html}`;
-      }
-      if (preparedSig.plainText) {
-        finalBodyText = finalBodyText.trim()
-          ? `${finalBodyText.trimEnd()}\n\n--\n${preparedSig.plainText}`
-          : `\n\n--\n${preparedSig.plainText}`;
-      }
-      if (preparedSig.inlineAttachments.length > 0) {
-        activeInlineAttachments.push(...preparedSig.inlineAttachments);
-      }
-    }
-
+    // 富文本签名转换是异步的：先上锁并标记发送中，避免连点或确认期间重复触发真实发送
+    sendLockRef.current = true;
     setSending(true);
     setErrorMsg(null);
     if (autoSaveTimerRef.current) {
@@ -835,6 +837,35 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     }
     const activeDraftId = draftIdRef.current || draftId || undefined;
     try {
+      // 渲染 Markdown 为兼容邮件客户端的内联样式 HTML，仅附带正文中实际引用到的内联截图
+      const mainBodyHtml = body.trim() ? renderMarkdownToEmailHTML(body) : '';
+      const activeInlineAttachments: InlineAttachmentInput[] = inlineImages
+        .filter((img) => referencedCids.has(img.contentId))
+        .map(({ contentId, path, name, contentType }) => ({
+          contentId,
+          path,
+          name,
+          contentType,
+        }));
+
+      // 若账号配置了富文本签名且已勾选附带，拼接富文本 HTML 并将签名内的 data:image 自动转为标准 cid: 内联附件
+      let finalBodyText = body;
+      let bodyHtml = mainBodyHtml;
+      if (includeRichSignature && richSignatureHtml) {
+        const preparedSig = await prepareRichSignatureForSend(richSignatureHtml);
+        if (preparedSig.html) {
+          bodyHtml = `${mainBodyHtml}${preparedSig.html}`;
+        }
+        if (preparedSig.plainText) {
+          finalBodyText = finalBodyText.trim()
+            ? `${finalBodyText.trimEnd()}\n\n--\n${preparedSig.plainText}`
+            : `\n\n--\n${preparedSig.plainText}`;
+        }
+        if (preparedSig.inlineAttachments.length > 0) {
+          activeInlineAttachments.push(...preparedSig.inlineAttachments);
+        }
+      }
+
       if (mode === 'forward' && targetMessageId) {
         await onForwardMail({
           accountId: selectedAccount.id,
@@ -882,13 +913,9 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : '发送邮件失败');
     } finally {
+      sendLockRef.current = false;
       setSending(false);
     }
-  };
-
-  const cancelSendGuard = () => {
-    setGuardWarnings([]);
-    requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
   const confirmSendGuard = () => {
@@ -896,14 +923,37 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     void handleSend(true);
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape' && guardWarnings.length > 0) {
-      e.preventDefault();
-      e.stopPropagation();
+  const handleGuardKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (consumeEscapeKey(e)) {
       cancelSendGuard();
       return;
     }
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sending && !isReadOnly) {
+    if (e.key !== 'Tab') return;
+    const dialog = guardDialogRef.current;
+    if (!dialog) return;
+    const focusables = Array.from(
+      dialog.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusables.length === 0) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (guardWarnings.length > 0 && consumeEscapeKey(e)) {
+      cancelSendGuard();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sending && !isReadOnly && !isPaused) {
       e.preventDefault();
       if (guardWarnings.length > 0) return;
       void handleSend();
@@ -1701,20 +1751,16 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       {guardWarnings.length > 0 && (
         <div
           onClick={cancelSendGuard}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault();
-              e.stopPropagation();
-              cancelSendGuard();
-            }
-          }}
-          style={{ zIndex: Z_LAYER.modal }}
+          onKeyDown={handleGuardKeyDown}
+          style={{ zIndex: Z_LAYER.confirm }}
           className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
         >
           <div
+            ref={guardDialogRef}
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="compose-send-guard-title"
+            aria-describedby="compose-send-guard-desc"
             onClick={(e) => e.stopPropagation()}
             className="glass-capsule w-full max-w-[440px] rounded-2xl border border-black/[0.08] p-5"
           >
@@ -1726,7 +1772,10 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
                 <div id="compose-send-guard-title" className="text-[14px] font-semibold text-zinc-900">
                   发送前请确认
                 </div>
-                <p className="mt-0.5 text-[11.5px] leading-relaxed text-zinc-500">
+                <p
+                  id="compose-send-guard-desc"
+                  className="mt-0.5 text-[11.5px] leading-relaxed text-zinc-500"
+                >
                   检测到以下可能误发的风险，请返回检查或确认仍要发送。
                 </p>
               </div>

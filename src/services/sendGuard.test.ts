@@ -38,6 +38,14 @@ describe('stripQuotedAndSignature', () => {
       stripQuotedAndSignature('我的回复\n\n发件人: 对方\n主题: 附件\n请查收附件'),
       '我的回复'
     );
+    assert.equal(
+      stripQuotedAndSignature('我的回复\n\n发件人：对方\n主题: 附件\n请查收附件'),
+      '我的回复'
+    );
+  });
+
+  it('不把 Markdown 分隔线 --- 误判为签名分隔符', () => {
+    assert.equal(stripQuotedAndSignature('正文\n\n---\n结尾'), '正文\n\n---\n结尾');
   });
 });
 
@@ -121,6 +129,11 @@ describe('detectMissingAttachmentWarning', () => {
 
   it('未提及附件时不提示', () => {
     assert.equal(detectMissingAttachmentWarning('你好，周三下午见。', false), null);
+    assert.equal(detectMissingAttachmentWarning('   ', false), null);
+  });
+
+  it('Markdown 分隔线不会截断后续附件提及', () => {
+    assert.ok(detectMissingAttachmentWarning('请查收附件\n\n---\n结尾', false));
   });
 });
 
@@ -388,5 +401,17 @@ describe('evaluateSendGuards', () => {
   it('无风险时不产生任何提醒或轻标提示', () => {
     const result = evaluateSendGuards(baseInput);
     assert.deepEqual(result, { warnings: [], externalHint: null });
+  });
+
+  it('仅有内联图片时仍提示附件遗漏，并注明未添加常规附件', () => {
+    const result = evaluateSendGuards({
+      ...baseInput,
+      body: '见附件',
+      hasInlineImages: true,
+    });
+    assert.equal(result.warnings.length, 1);
+    assert.equal(result.warnings[0]?.kind, 'missing-attachment');
+    assert.match(result.warnings[0]?.detail || '', /未添加常规附件/);
+    assert.match(result.warnings[0]?.detail || '', /内联图片/);
   });
 });

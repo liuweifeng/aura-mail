@@ -44,6 +44,28 @@ func TestSendSettingsPersistenceAndNormalization(t *testing.T) {
 		}
 	}
 
+	// 旧配置缺少提醒字段时应回落默认开启，非法缓冲时长回落默认 8 秒
+	if _, err := store.db.Exec(
+		`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('send_settings', ?)`,
+		`{"undoSendSeconds":5}`,
+	); err != nil {
+		t.Fatalf("写入旧版发信设置失败：%v", err)
+	}
+	legacy := store.GetSendSettings()
+	if legacy.UndoSendSeconds != 5 || !legacy.WarnMissingAttachment || !legacy.WarnExternalRecipients {
+		t.Fatalf("旧版配置缺少字段时应保留默认提醒开关：%+v", legacy)
+	}
+	if _, err := store.db.Exec(
+		`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('send_settings', ?)`,
+		`{"undoSendSeconds":7,"warnMissingAttachment":false,"warnExternalRecipients":true}`,
+	); err != nil {
+		t.Fatalf("写入非法缓冲时长配置失败：%v", err)
+	}
+	normalized := store.GetSendSettings()
+	if normalized.UndoSendSeconds != 8 || normalized.WarnMissingAttachment || !normalized.WarnExternalRecipients {
+		t.Fatalf("异常缓冲时长应回落 8 秒并保留开关值：%+v", normalized)
+	}
+
 	svc := &MailService{store: store}
 	if _, err := svc.UpdateSendSettings(SendSettings{
 		UndoSendSeconds:        5,
