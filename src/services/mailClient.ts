@@ -75,9 +75,12 @@ import {
   SendQueueUpdatedPayload,
   SendSettings,
   SnoozeWokenPayload,
+  SummarizeThreadInput,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
+  ThreadAISummary,
+  ThreadSummaryItem,
   TodayBriefingData,
   UpdateAccountCredentialInput,
   UpdateAccountProfileInput,
@@ -158,9 +161,12 @@ export type {
   SendQueueUpdatedPayload,
   SendSettings,
   SnoozeWokenPayload,
+  SummarizeThreadInput,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
+  ThreadAISummary,
+  ThreadSummaryItem,
   TodayBriefingData,
   UpdateAccountCredentialInput,
   UpdateAccountProfileInput,
@@ -577,6 +583,21 @@ export const mailClient = {
   async summarizeMessageWithAI(messageId: string, force = false): Promise<MessageAIMeta> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中使用 AI 摘要');
     return MailService.summarizeMessageWithAI(messageId, force);
+  },
+
+  /** 纯本地 0ms 读取整条会话脉络缓存；无缓存或未接入桌面端时返回 null，绝不触发模型请求。 */
+  async getCachedThreadSummary(
+    accountId: string,
+    conversationId: string
+  ): Promise<ThreadAISummary | null> {
+    if (!isMyGo()) return null;
+    return MailService.getCachedThreadSummary(accountId, conversationId);
+  },
+
+  /** 显式调用 AI 梳理整条会话脉络（仅读取本地缓存正文/摘要/预览，严格 Draft-Only）。 */
+  async summarizeThreadWithAI(messageId: string, force = false): Promise<ThreadAISummary> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中使用 AI 会话梳理');
+    return MailService.summarizeThreadWithAI({ messageId, force });
   },
 
   /** 把当前邮件主题和可读正文译成简体中文。未配置大模型时与 AI 摘要返回同一句提示，不会发请求。 */

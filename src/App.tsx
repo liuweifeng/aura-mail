@@ -53,6 +53,7 @@ import {
   SearchResult,
   SendMailInput,
   SendQueueUpdatedPayload,
+  ThreadAISummary,
   TodayBriefingData,
   AIUnavailableState,
   WaitingFollowUpItem,
@@ -132,6 +133,11 @@ import {
   withoutSendQueueItem,
 } from './services/sendQueue';
 import type { ComposeRecoveryLike, SendQueueFailure, SendQueueUiState } from './services/sendQueue';
+import {
+  shouldEnableThreadSummary,
+  threadSummaryScopeKey,
+  threadSummaryScopeId,
+} from './services/threadSummary';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -290,6 +296,12 @@ export function App() {
   const [aiUnavailable, setAiUnavailable] = useState<AIUnavailableState | null>(null);
   const [aiRetrying, setAiRetrying] = useState(false);
   const [aiSummarizing, setAiSummarizing] = useState(false);
+  const [threadSummaryState, setThreadSummaryState] = useState<{
+    scopeKey: string;
+    summary: ThreadAISummary | null;
+    loading: boolean;
+    error: string | null;
+  }>({ scopeKey: '', summary: null, loading: false, error: null });
   const [mailTranslation, setMailTranslation] = useState<MailTranslation | null>(null);
   const [translationView, setTranslationView] = useState<'original' | 'translated'>('original');
   const [translatingIds, setTranslatingIds] = useState<string[]>([]);
@@ -323,6 +335,10 @@ export function App() {
   const translationCacheRef = useRef(new Map<string, MailTranslation>());
   const translatingIdsRef = useRef(new Set<string>());
   const messageDetailRef = useRef<MessageDetail | null>(null);
+  const threadSummarySeqRef = useRef(0);
+  const threadSummaryKeyRef = useRef('');
+  const threadSummaryInFlightRef = useRef<number | null>(null);
+  const threadSummarySummaryEpochRef = useRef(0);
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
   const listLoadedKeyRef = useRef(listLoadedKey);
@@ -387,6 +403,83 @@ export function App() {
       cancelled = true;
     };
   }, [selectedSummary?.id]);
+
+  // 会话脉络状态统一在事件回调/effect 中维护，render 阶段保持纯函数（不写 ref、不 setState）。
+  const clearThreadSummary = useCallback(() => {
+    threadSummarySeqRef.current += 1;
+    threadSummaryKeyRef.current = '';
+    threadSummaryInFlightRef.current = null;
+    threadSummarySummaryEpochRef.current += 1;
+    setThreadSummaryState({ scopeKey: '', summary: null, loading: false, error: null });
+  }, []);
+
+  const beginThreadSummary = useCallback((accountId: string, conversationId: string) => {
+    const scopeKey = accountId && conversationId ? `${accountId}:${conversationId}` : '';
+    if (
+      scopeKey &&
+      threadSummaryKeyRef.current === scopeKey &&
+      threadSummaryInFlightRef.current === threadSummarySeqRef.current
+    ) {
+      // 同一会话梳理进行中：不打断正在进行的请求
+      return;
+    }
+    const token = ++threadSummarySeqRef.current;
+    const summaryEpoch = threadSummarySummaryEpochRef.current;
+    threadSummaryKeyRef.current = scopeKey;
+    setThreadSummaryState((prev) => {
+      if (prev.scopeKey === scopeKey) {
+        if (prev.error === null) return prev;
+        return { ...prev, error: null };
+      }
+      return { scopeKey, summary: null, loading: scopeKey !== '', error: null };
+    });
+    if (!scopeKey || !isDesktopRuntime()) return;
+    void mailClient
+      .getCachedThreadSummary(accountId, conversationId)
+      .then((cached) => {
+        if (
+          threadSummarySeqRef.current !== token ||
+          threadSummarySummaryEpochRef.current !== summaryEpoch
+        ) {
+          return;
+        }
+        setThreadSummaryState({ scopeKey, summary: cached, loading: false, error: null });
+      })
+      .catch(() => {
+        if (
+          threadSummarySeqRef.current !== token ||
+          threadSummarySummaryEpochRef.current !== summaryEpoch
+        ) {
+          return;
+        }
+        setThreadSummaryState((prev) =>
+          prev.scopeKey === scopeKey
+            ? { ...prev, loading: false }
+            : { scopeKey, summary: null, loading: false, error: null }
+        );
+      });
+  }, []);
+
+  // 取消选中（切换到本地草稿、清空选中或关闭列表）时清理会话脉络状态，避免残留到下一次打开
+  useEffect(() => {
+    if (!selectedSummary) clearThreadSummary();
+  }, [selectedSummary, clearThreadSummary]);
+
+  // 仅在当前详情属于该会话时向阅读面板暴露脉络状态，避免切换会话瞬间串用旧缓存
+  const detailThreadSummaryScopeKey = useMemo(() => {
+    if (!messageDetail) return '';
+    return threadSummaryScopeKey(
+      messageDetail.accountId,
+      messageDetail.threadMessages,
+      messageDetail
+    );
+  }, [messageDetail]);
+  const threadSummaryScopeMatched =
+    detailThreadSummaryScopeKey !== '' &&
+    threadSummaryState.scopeKey === detailThreadSummaryScopeKey;
+  const threadSummary = threadSummaryScopeMatched ? threadSummaryState.summary : null;
+  const threadSummaryLoading = threadSummaryScopeMatched ? threadSummaryState.loading : false;
+  const threadSummaryError = threadSummaryScopeMatched ? threadSummaryState.error : null;
 
   const scopeKey = listSelectionKey({
     accountId: activeAccountId,
@@ -1107,6 +1200,16 @@ export function App() {
         setSelectedSummary(mergedDetail);
         messageDetailRef.current = mergedDetail;
         selectedSummaryRef.current = mergedDetail;
+        // 详情加载成功后统一初始化/刷新会话脉络缓存（同一会话重新打开也会刷新 stale 状态）
+        const threadAccountID = (mergedDetail.accountId || '').trim();
+        const threadConversationID = shouldEnableThreadSummary(mergedDetail.threadMessages)
+          ? threadSummaryScopeId(mergedDetail.threadMessages, mergedDetail)
+          : '';
+        if (threadAccountID && threadConversationID) {
+          beginThreadSummary(threadAccountID, threadConversationID);
+        } else {
+          clearThreadSummary();
+        }
         // 详情里的收件人/抄送可能刚从 GetItem 回填。仅写回当前邮件与后端确认的跨文件夹副本 ID。
         const patchRecipients = (m: MessageSummary): MessageSummary =>
           patchSummaryRecipients(m, mergedDetail);
@@ -1150,6 +1253,8 @@ export function App() {
         setCacheStats(stats);
       } catch (err) {
         if (reqId !== detailReqIdRef.current) return;
+        // 详情加载失败时清理会话脉络状态，避免残留上一次会话的摘要
+        clearThreadSummary();
         setDetailError(err instanceof Error ? err.message : '按需拉取正文失败');
       } finally {
         if (reqId === detailReqIdRef.current) {
@@ -1157,7 +1262,7 @@ export function App() {
         }
       }
     },
-    [mergeReadCommit, showToast]
+    [mergeReadCommit, showToast, beginThreadSummary, clearThreadSummary]
   );
 
   const loadDetailRef = useRef(loadMessageDetail);
@@ -2691,6 +2796,70 @@ export function App() {
     [aiSummarizing, showToast]
   );
 
+  const handleSummarizeThread = useCallback(async (force = false) => {
+    const detail = messageDetailRef.current;
+    if (!detail || !shouldEnableThreadSummary(detail.threadMessages)) return;
+    const accountId = (detail.accountId || '').trim();
+    const conversationId = threadSummaryScopeId(detail.threadMessages, detail);
+    if (!accountId || !conversationId) return;
+    const scope = `${accountId}:${conversationId}`;
+    const seq = threadSummarySeqRef.current;
+    if (threadSummaryKeyRef.current !== scope) return;
+    if (threadSummaryInFlightRef.current === seq) return;
+    threadSummaryInFlightRef.current = seq;
+    threadSummarySummaryEpochRef.current += 1;
+    setThreadSummaryState((prev) =>
+      prev.scopeKey === scope
+        ? { ...prev, loading: true, error: null }
+        : { scopeKey: scope, summary: null, loading: true, error: null }
+    );
+    try {
+      const result = await mailClient.summarizeThreadWithAI(detail.id, force);
+      if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
+      setThreadSummaryState({ scopeKey: scope, summary: result, loading: false, error: null });
+    } catch (err) {
+      if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
+      const message = err instanceof Error ? err.message : '整条会话脉络梳理失败，请稍后重试';
+      // 失败时保留旧缓存（若缓存读取尚未完成则补读一次本地缓存），不影响用户继续阅读
+      let cached: ThreadAISummary | null = null;
+      if (isDesktopRuntime()) {
+        try {
+          cached = await mailClient.getCachedThreadSummary(accountId, conversationId);
+        } catch {
+          cached = null;
+        }
+      }
+      if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
+      setThreadSummaryState((prev) => ({
+        scopeKey: scope,
+        summary: cached ?? (prev.scopeKey === scope ? prev.summary : null),
+        loading: false,
+        error: message,
+      }));
+    } finally {
+      if (threadSummaryInFlightRef.current === seq) {
+        threadSummaryInFlightRef.current = null;
+      }
+    }
+  }, []);
+
+  const handleDraftThreadAction = useCallback(
+    async (messageId: string, draftSeed: string) => {
+      const targetId = (messageId || messageDetailRef.current?.id || '').trim();
+      if (!targetId) return;
+      try {
+        let target = messageDetailRef.current;
+        if (!target || target.id !== targetId) {
+          target = await mailClient.getMessageDetail(targetId);
+        }
+        handleOpenReply(target, false, draftSeed);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '加载该邮件失败，无法起草回复');
+      }
+    },
+    [handleOpenReply, showToast]
+  );
+
   const handleTranslate = useCallback(
     async (messageId: string, force = false) => {
       // 按邮件分别记录进行中的请求。A 还在翻译时，B 的点击要发出；同一封不要重复发。
@@ -3933,6 +4102,13 @@ export function App() {
             onForward={(detail) => handleOpenForward(detail)}
             onSummarizeAI={handleSummarizeAI}
             aiSummarizing={aiSummarizing}
+            threadSummary={threadSummary}
+            threadSummaryLoading={threadSummaryLoading}
+            threadSummaryError={threadSummaryError}
+            onSummarizeThread={(force) => void handleSummarizeThread(force)}
+            onDraftThreadAction={(messageId, draftSeed) =>
+              void handleDraftThreadAction(messageId, draftSeed)
+            }
             translation={mailTranslation}
             translationView={translationView}
             translating={translatingIds.includes(selectedSummary?.id ?? '')}

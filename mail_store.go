@@ -283,6 +283,29 @@ CREATE TABLE IF NOT EXISTS classification_rules (
 CREATE INDEX IF NOT EXISTS idx_classification_rules_lookup
 	ON classification_rules(enabled, match_type, match_value);
 
+CREATE TABLE IF NOT EXISTS thread_ai_summaries (
+	account_id TEXT NOT NULL,
+	thread_key TEXT NOT NULL,
+	fingerprint TEXT NOT NULL,
+	overview TEXT NOT NULL DEFAULT '',
+	evolution_json TEXT NOT NULL DEFAULT '[]',
+	decisions_json TEXT NOT NULL DEFAULT '[]',
+	disagreements_json TEXT NOT NULL DEFAULT '[]',
+	blockers_json TEXT NOT NULL DEFAULT '[]',
+	my_actions_json TEXT NOT NULL DEFAULT '[]',
+	message_count INTEGER NOT NULL DEFAULT 0,
+	cached_body_count INTEGER NOT NULL DEFAULT 0,
+	truncated_count INTEGER NOT NULL DEFAULT 0,
+	filtered_hr_count INTEGER NOT NULL DEFAULT 0,
+	model_name TEXT NOT NULL DEFAULT '',
+	generated_at INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY(account_id, thread_key),
+	FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_ai_summaries_account_generated
+	ON thread_ai_summaries(account_id, generated_at DESC);
+
 CREATE TABLE IF NOT EXISTS pending_status_writes (
 	message_id TEXT NOT NULL,
 	account_id TEXT NOT NULL,

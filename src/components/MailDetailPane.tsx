@@ -63,6 +63,7 @@ import {
   MailTranslation,
   MessageDetail,
   MessageSummary,
+  ThreadAISummary,
 } from '../services/mailClient';
 import {
   aiIntentBadgeClass,
@@ -104,6 +105,18 @@ import {
   hasExpandableAiDetails,
   visibleAttachmentCount,
 } from '../services/progressiveDisclosure';
+import {
+  findThreadReferenceMessage,
+  threadReferenceLabel,
+  threadSummaryButtonLabel,
+  threadSummaryCoverageText,
+  threadSummaryDraftSeed,
+  threadSummaryHrNotice,
+  threadSummaryRefreshLabel,
+  threadSummaryScopeKey,
+  threadSummarySections,
+  threadSummaryStaleNotice,
+} from '../services/threadSummary';
 
 interface MailDetailPaneProps {
   selectedSummary: MessageSummary | null;
@@ -132,6 +145,11 @@ interface MailDetailPaneProps {
   onForward: (detail: MessageDetail) => void;
   onSummarizeAI?: (messageId: string, force?: boolean) => Promise<void>;
   aiSummarizing?: boolean;
+  threadSummary?: ThreadAISummary | null;
+  threadSummaryLoading?: boolean;
+  threadSummaryError?: string | null;
+  onSummarizeThread?: (force?: boolean) => void;
+  onDraftThreadAction?: (messageId: string, draftSeed: string) => void;
   translation?: MailTranslation | null;
   translationView?: 'original' | 'translated';
   translating?: boolean;
@@ -652,6 +670,11 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   onForward,
   onSummarizeAI,
   aiSummarizing = false,
+  threadSummary = null,
+  threadSummaryLoading = false,
+  threadSummaryError = null,
+  onSummarizeThread,
+  onDraftThreadAction,
   translation = null,
   translationView = 'original',
   translating = false,
@@ -679,6 +702,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   const allowRemoteImages =
     remoteImages.loadAll || (messageId !== '' && allowedRemoteImageMessages.has(messageId));
   const [threadExpanded, setThreadExpanded] = useState(false);
+  const [threadSummaryOpen, setThreadSummaryOpen] = useState(false);
   const [openAddressKey, setOpenAddressKey] = useState<string | null>(null);
   const [recipientsExpanded, setRecipientsExpanded] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
@@ -708,6 +732,22 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   const [newCategoryName, setNewCategoryName] = useState('');
   const [savingCategories, setSavingCategories] = useState(false);
   const [meetingResponding, setMeetingResponding] = useState<'accept' | 'tentative' | 'decline' | null>(null);
+
+  // 同一会话内切换邮件时保持脉络面板展开；切换到其他会话时自动收起（避免串线）。
+  // 同会话混杂有/无 conversationGuid 时按 threadMessages 中首个非空 guid 归一化，避免切换引用邮件时误收起。
+  const resolvedThreadSummaryKey = useMemo(() => {
+    if (!detail) return null;
+    return threadSummaryScopeKey(detail.accountId, detail.threadMessages, detail);
+  }, [detail]);
+  const lastThreadSummaryKeyRef = useRef('');
+  useEffect(() => {
+    // 详情加载期间 detail 暂为空（resolvedThreadSummaryKey === null），保留当前会话键；
+    // 仅当会话键实际变化时收起面板，避免同会话切换引用邮件时误收起。
+    if (resolvedThreadSummaryKey === null) return;
+    if (lastThreadSummaryKeyRef.current === resolvedThreadSummaryKey) return;
+    lastThreadSummaryKeyRef.current = resolvedThreadSummaryKey;
+    setThreadSummaryOpen(false);
+  }, [resolvedThreadSummaryKey]);
 
   // 正文内查找（⌘F）状态（含中文输入法 IME 组合态保护）
   const [findOpen, setFindOpen] = useState(false);
@@ -2300,57 +2340,311 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
         )}
 
         {/* 同主题会话脉络条（存在 2 封及以上往来邮件时展示） */}
-        {detail?.threadMessages && detail.threadMessages.length > 1 && (
-          <div className="mt-3 rounded-xl border border-black/[0.06] bg-zinc-50/75 px-3 py-2 text-[12px]">
-            <button
-              type="button"
-              onClick={() => setThreadExpanded((v) => !v)}
-              className="flex w-full items-center justify-between text-left font-medium text-zinc-700 hover:text-zinc-950"
-            >
-              <span className="flex items-center gap-1.5">
-                {threadExpanded ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
-                )}
-                <MessageSquare className="h-3.5 w-3.5 text-blue-500" />
-                <span>同主题往来会话（共 {detail.threadMessages.length} 封）</span>
-              </span>
-              <span className="text-[11px] font-normal text-zinc-400">
-                {threadExpanded ? '收起脉络' : '展开查看上下游邮件'}
-              </span>
-            </button>
-            {threadExpanded && (
-              <div className="mt-2 space-y-1 border-t border-black/[0.05] pt-2">
-                {detail.threadMessages.map((tm) => {
-                  const isCurrent = tm.id === detail.id;
-                  return (
+        {detail?.threadMessages && detail.threadMessages.length > 1 && (() => {
+          const sections = threadSummarySections(threadSummary);
+          const hrNotice = threadSummaryHrNotice(threadSummary?.filteredHrCount);
+          const staleNotice = threadSummaryStaleNotice(threadSummary?.stale);
+          const metaParts = [
+            threadSummaryCoverageText(threadSummary),
+            threadSummary?.modelName ? `由 ${threadSummary.modelName} 生成` : '',
+            threadSummary?.generatedAt ? formatFullDateTime(threadSummary.generatedAt) : '',
+          ].filter(Boolean);
+          return (
+            <div className="mt-3 rounded-xl border border-black/[0.06] bg-zinc-50/75 px-3 py-2 text-[12px]">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  aria-expanded={threadExpanded}
+                  aria-controls={threadExpanded ? 'thread-messages-list' : undefined}
+                  onClick={() => setThreadExpanded((v) => !v)}
+                  className="flex min-w-0 flex-1 items-center gap-1.5 text-left font-medium text-zinc-700 hover:text-zinc-950"
+                >
+                  {threadExpanded ? (
+                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  )}
+                  <MessageSquare className="h-3.5 w-3.5 shrink-0 text-blue-500" />
+                  <span className="min-w-0 truncate">同主题往来会话（共 {detail.threadMessages.length} 封）</span>
+                </button>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onSummarizeThread && (
                     <button
-                      key={tm.id}
                       type="button"
-                      onClick={() => !isCurrent && onSelectThreadMessage(tm)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
-                        isCurrent
-                          ? 'bg-blue-500/10 font-semibold text-blue-800'
-                          : 'text-zinc-600 hover:bg-white hover:text-zinc-900'
+                      disabled={threadSummaryLoading}
+                      aria-expanded={threadSummaryOpen}
+                      aria-controls={threadSummaryOpen ? 'thread-summary-panel' : undefined}
+                      title={
+                        threadSummary
+                          ? threadSummary.stale
+                            ? '会话有新往来，点击查看上次脉络并更新'
+                            : '查看整条会话的 AI 脉络梳理'
+                          : '调用 AI 梳理整条会话的背景演进、共识、分歧、卡点与待办'
+                      }
+                      onClick={() => {
+                        if (threadSummaryOpen) {
+                          setThreadSummaryOpen(false);
+                          return;
+                        }
+                        setThreadSummaryOpen(true);
+                        if (!threadSummary && !threadSummaryLoading) {
+                          onSummarizeThread(false);
+                        }
+                      }}
+                      className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:opacity-50 ${
+                        threadSummary
+                          ? 'border-indigo-500/25 bg-indigo-50/80 text-indigo-700 hover:bg-indigo-100/70'
+                          : 'border-black/[0.07] bg-white text-zinc-700 hover:border-indigo-500/25 hover:bg-indigo-50/60 hover:text-indigo-700'
                       }`}
                     >
-                      <span className="min-w-0 flex-1 truncate">
-                        <span className="mr-1.5 font-medium">{tm.senderName}</span>
-                        <span className="text-zinc-400">
-                          {tm.bodyPreview || tm.subject}
-                        </span>
-                      </span>
-                      <span className="shrink-0 text-[10.5px] tabular-nums text-zinc-400">
-                        {formatMailTime(tm.receivedAt)}
-                      </span>
+                      {threadSummaryLoading ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-indigo-600" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 text-indigo-500" />
+                      )}
+                      <span>{threadSummaryButtonLabel(threadSummary, threadSummaryOpen)}</span>
+                      {threadSummary?.stale && (
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"
+                          title={staleNotice}
+                          aria-label={staleNotice}
+                        />
+                      )}
                     </button>
-                  );
-                })}
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setThreadExpanded((v) => !v)}
+                    className="hidden text-[11px] font-normal text-zinc-400 hover:text-zinc-700 min-[560px]:inline"
+                  >
+                    {threadExpanded ? '收起往来邮件' : '展开上下游邮件'}
+                  </button>
+                </div>
               </div>
-            )}
-          </div>
-        )}
+
+              {/* 整条会话 AI 脉络面板（可追溯具体邮件；仅显式点击后请求模型） */}
+              {threadSummaryOpen && (
+                <div
+                  id="thread-summary-panel"
+                  role="region"
+                  aria-label="整条会话 AI 脉络"
+                  aria-busy={threadSummaryLoading}
+                  className="mt-2 rounded-2xl border border-indigo-500/15 bg-gradient-to-br from-indigo-50/70 via-white/95 to-blue-50/45 p-3 text-[12px] shadow-[0_1px_4px_rgba(79,70,229,0.06)]"
+                >
+                  {threadSummaryLoading && !threadSummary && (
+                    <div role="status" aria-live="polite" className="flex items-center gap-2 text-[12px] text-indigo-700">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>正在梳理整条会话，请稍候…</span>
+                    </div>
+                  )}
+
+                  {threadSummaryError && (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-500/10 px-2.5 py-1.5 text-[11.5px] text-rose-700"
+                    >
+                      <span className="min-w-0 break-words [overflow-wrap:anywhere]">{threadSummaryError}</span>
+                      {onSummarizeThread && !threadSummaryLoading && (
+                        <button
+                          type="button"
+                          onClick={() => onSummarizeThread(Boolean(threadSummary))}
+                          className="inline-flex h-6 shrink-0 items-center rounded-lg bg-white px-2 text-[11px] font-medium text-rose-700 ring-1 ring-rose-500/20 transition hover:bg-rose-50 focus-visible:ring-2 focus-visible:ring-rose-500/40 focus-visible:outline-none"
+                        >
+                          重试
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {threadSummary && (
+                    <>
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                          <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
+                          <span className="min-w-0 text-[12.5px] leading-snug font-semibold break-words text-zinc-900 [overflow-wrap:anywhere]">
+                            {threadSummary.overview || '整条会话 AI 脉络'}
+                          </span>
+                        </div>
+                        {onSummarizeThread && (
+                          <button
+                            type="button"
+                            disabled={threadSummaryLoading}
+                            onClick={() => onSummarizeThread(true)}
+                            title="重新读取本地缓存并调用 AI 更新整条会话脉络"
+                            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-lg border border-indigo-500/20 bg-white/90 px-2 text-[11px] font-medium whitespace-nowrap text-indigo-700 transition hover:bg-indigo-600 hover:text-white focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none disabled:opacity-50"
+                          >
+                            {threadSummaryLoading ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Sparkles className="h-3 w-3" />
+                            )}
+                            <span>{threadSummaryRefreshLabel(threadSummary, threadSummaryLoading)}</span>
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-zinc-500">
+                        {metaParts.map((part, index) => (
+                          <span key={`${index}-${part}`} className="inline-flex items-center gap-2">
+                            {index > 0 && <span className="text-zinc-300">·</span>}
+                            <span className={index === 0 ? 'text-zinc-600' : ''}>{part}</span>
+                          </span>
+                        ))}
+                        {staleNotice && (
+                          <span className="rounded-full bg-amber-500/15 px-2 py-0.5 font-medium text-amber-700">
+                            {staleNotice}
+                          </span>
+                        )}
+                      </div>
+
+                      {hrNotice && (
+                        <div className="mt-2 flex items-start gap-1.5 rounded-xl border border-amber-500/20 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900">
+                          <ShieldAlert className="mt-0.5 h-3 w-3 shrink-0 text-amber-600" />
+                          <span>{hrNotice}</span>
+                        </div>
+                      )}
+
+                      {sections.length > 0 && (
+                        <div className="mt-2.5 space-y-2">
+                          {sections.map((section) => {
+                            const headingId = `thread-summary-${section.key}-${detail.id}`;
+                            return (
+                              <section
+                                key={section.key}
+                                aria-labelledby={headingId}
+                                className="rounded-xl bg-white/75 px-2.5 py-2 ring-1 ring-black/[0.04]"
+                              >
+                                <h4
+                                  id={headingId}
+                                  className="mb-1 text-[11px] font-semibold tracking-wide text-indigo-800"
+                                >
+                                  {section.title}
+                                </h4>
+                                <ul className="space-y-1.5">
+                                  {section.items.map((item, index) => {
+                                    const refMsg = findThreadReferenceMessage(detail.threadMessages, item.messageId);
+                                    const refLabel = threadReferenceLabel(detail.threadMessages, item.messageId);
+                                    const isCurrent = refMsg?.id === detail.id;
+                                    return (
+                                      <li
+                                        key={`${section.key}-${index}-${item.messageId || ''}`}
+                                        className="text-[12px] leading-relaxed text-zinc-700"
+                                      >
+                                        <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+                                          <div className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">
+                                            {item.timeLabel && (
+                                              <span className="mr-1.5 inline-block rounded bg-indigo-500/10 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-indigo-700">
+                                                {item.timeLabel}
+                                              </span>
+                                            )}
+                                            <span>{item.text}</span>
+                                          </div>
+                                          <div className="flex shrink-0 flex-wrap items-center gap-1">
+                                            {refLabel && refMsg && (
+                                              <button
+                                                type="button"
+                                                disabled={isCurrent}
+                                                onClick={() => {
+                                                  if (!isCurrent) onSelectThreadMessage(refMsg);
+                                                }}
+                                                title={
+                                                  isCurrent
+                                                    ? '当前正在查看这封邮件'
+                                                    : `跳转阅读「${refMsg.subject || refMsg.senderName || '该邮件'}」`
+                                                }
+                                                className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10.5px] transition focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none ${
+                                                  isCurrent
+                                                    ? 'cursor-default bg-black/[0.04] text-zinc-400'
+                                                    : 'bg-indigo-500/8 text-indigo-700 hover:bg-indigo-500/15 hover:text-indigo-900'
+                                                }`}
+                                              >
+                                                <Mail className="h-2.5 w-2.5 shrink-0" />
+                                                <span>{refLabel}</span>
+                                              </button>
+                                            )}
+                                            {section.key === 'myActions' && onDraftThreadAction && (
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  onDraftThreadAction(
+                                                    item.messageId || detail.id,
+                                                    threadSummaryDraftSeed(item)
+                                                  )
+                                                }
+                                                title="打开撰写弹窗并预填草稿意图（绝不会自动发送）"
+                                                className="inline-flex items-center gap-0.5 rounded-full border border-indigo-500/20 bg-white/95 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700 shadow-2xs transition hover:border-indigo-500/40 hover:bg-indigo-600 hover:text-white focus-visible:ring-2 focus-visible:ring-indigo-500/40 focus-visible:outline-none"
+                                              >
+                                                <Wand2 className="h-2.5 w-2.5" />
+                                                <span>起草回复</span>
+                                              </button>
+                                            )}
+                                          </div>
+                                        </div>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </section>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {sections.length === 0 && !hrNotice && (
+                        <div className="mt-1 text-[11.5px] text-zinc-500">
+                          {threadSummary.overview || '模型未提炼出明确的脉络要点，可尝试重新梳理。'}
+                        </div>
+                      )}
+
+                      {threadSummaryLoading && (
+                        <div role="status" aria-live="polite" className="mt-2 flex items-center gap-1.5 text-[11px] text-indigo-700">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          <span>正在重新梳理整条会话…</span>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {!threadSummary && !threadSummaryLoading && !threadSummaryError && (
+                    <div className="text-[11.5px] text-zinc-500">
+                      点击「梳理脉络」即可基于本机会话缓存提炼背景演进、共识、分歧、卡点与待办。
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {threadExpanded && (
+                <div id="thread-messages-list" className="mt-2 space-y-1 border-t border-black/[0.05] pt-2">
+                  {detail.threadMessages.map((tm) => {
+                    const isCurrent = tm.id === detail.id;
+                    return (
+                      <button
+                        key={tm.id}
+                        type="button"
+                        onClick={() => !isCurrent && onSelectThreadMessage(tm)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] transition ${
+                          isCurrent
+                            ? 'bg-blue-500/10 font-semibold text-blue-800'
+                            : 'text-zinc-600 hover:bg-white hover:text-zinc-900'
+                        }`}
+                      >
+                        <span className="min-w-0 flex-1 truncate">
+                          <span className="mr-1.5 font-medium">{tm.senderName}</span>
+                          <span className="text-zinc-400">
+                            {tm.bodyPreview || tm.subject}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[10.5px] tabular-nums text-zinc-400">
+                          {formatMailTime(tm.receivedAt)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* 远程图片隐私拦截提示条 */}
         {detail?.bodyType === 'html' && viewMode === 'rich' && hasRemoteImages && !allowRemoteImages && (

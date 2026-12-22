@@ -166,6 +166,44 @@ type MessageDetail struct {
 	FetchedFromRemote bool             `json:"fetchedFromRemote"`
 }
 
+// ThreadSummaryItem 是会话脉络中可溯源到具体邮件的单条结论。
+type ThreadSummaryItem struct {
+	// TimeLabel 仅“背景演进”使用，如 12/20。
+	TimeLabel string `json:"timeLabel,omitempty"`
+	Text      string `json:"text"`
+	// MessageID 为当前会话内真实邮件 ID，无法确认归属时为空字符串。
+	MessageID string `json:"messageId,omitempty"`
+	// DraftHint 仅“需要我做的事”使用，用于预填回复草稿意图（Draft-Only，绝不自动发送）。
+	DraftHint string `json:"draftHint,omitempty"`
+}
+
+// ThreadAISummary 是整条往来会话的 AI 脉络梳理结果（按账号与会话指纹缓存，绝不自动触发模型）。
+type ThreadAISummary struct {
+	AccountID       string              `json:"accountId"`
+	ThreadKey       string              `json:"threadKey"`
+	Fingerprint     string              `json:"fingerprint"`
+	Overview        string              `json:"overview"`
+	Evolution       []ThreadSummaryItem `json:"evolution"`
+	Decisions       []ThreadSummaryItem `json:"decisions"`
+	Disagreements   []ThreadSummaryItem `json:"disagreements"`
+	Blockers        []ThreadSummaryItem `json:"blockers"`
+	MyActions       []ThreadSummaryItem `json:"myActions"`
+	MessageCount    int                 `json:"messageCount"`
+	CachedBodyCount int                 `json:"cachedBodyCount"`
+	TruncatedCount  int                 `json:"truncatedCount"`
+	FilteredHRCount int                 `json:"filteredHrCount"`
+	ModelName       string              `json:"modelName,omitempty"`
+	GeneratedAt     int64               `json:"generatedAt,omitempty"`
+	// Stale 由纯本地缓存在读取时按当前指纹计算：为 true 时展示旧结果并提示用户点击更新。
+	Stale bool `json:"stale,omitempty"`
+}
+
+// SummarizeThreadInput 是显式触发整条会话脉络梳理的输入；绝不随后台轮询自动调用模型。
+type SummarizeThreadInput struct {
+	MessageID string `json:"messageId"`
+	Force     bool   `json:"force"`
+}
+
 // MessageLocation 描述一封邮件及其所在文件夹，供点击新邮件通知后定位目标邮件。
 type MessageLocation struct {
 	Message MessageSummary `json:"message"`
