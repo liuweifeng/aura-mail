@@ -15,6 +15,7 @@ import {
   BatchReadInput,
   ReadStateCommit,
   CacheStats,
+  CancelSendResult,
   CategoryPreset,
   ConfigureEASFallbackInput,
   ContactProfile,
@@ -24,6 +25,7 @@ import {
   DraftAttachmentRef,
   EASConnectInput,
   EmailAddress,
+  EnqueueSendInput,
   EWSConnectInput,
   IMAPConnectInput,
   IMAPOAuthLoginInput,
@@ -53,6 +55,7 @@ import {
   MoveMessagesInput,
   OofSettings,
   OutgoingAttachment,
+  PendingSendView,
   PushStatus,
   RenameFolderInput,
   ReplyMailInput,
@@ -61,6 +64,7 @@ import {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendQueueUpdatedPayload,
   SendSettings,
   SnoozeWokenPayload,
   SyncProgressEvent,
@@ -88,6 +92,7 @@ export type {
   BatchDeleteInput,
   BatchReadInput,
   CacheStats,
+  CancelSendResult,
   CategoryPreset,
   ConfigureEASFallbackInput,
   ContactProfile,
@@ -97,6 +102,7 @@ export type {
   DraftAttachmentRef,
   EASConnectInput,
   EmailAddress,
+  EnqueueSendInput,
   EWSConnectInput,
   IMAPConnectInput,
   IMAPOAuthLoginInput,
@@ -124,6 +130,7 @@ export type {
   MoveMessagesInput,
   OofSettings,
   OutgoingAttachment,
+  PendingSendView,
   PushStatus,
   RenameFolderInput,
   ReplyMailInput,
@@ -132,6 +139,7 @@ export type {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendQueueUpdatedPayload,
   SendSettings,
   SnoozeWokenPayload,
   SyncProgressEvent,
@@ -270,6 +278,28 @@ export const mailClient = {
   async forwardMail(input: ForwardMailInput): Promise<void> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中转发邮件');
     return MailService.forwardMail(input);
+  },
+
+  async queueSendMail(input: EnqueueSendInput): Promise<PendingSendView> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中发送邮件');
+    return MailService.queueSendMail(input);
+  },
+
+  async cancelQueuedSend(queueId: string): Promise<CancelSendResult> {
+    if (!isMyGo()) {
+      return { cancelled: false, queueId, reason: '请在 Aura Mail 桌面客户端中撤销发送' };
+    }
+    return MailService.cancelQueuedSend(queueId);
+  },
+
+  async sendQueuedNow(queueId: string): Promise<void> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中立即发送邮件');
+    return MailService.sendQueuedNow(queueId);
+  },
+
+  async listPendingSends(): Promise<PendingSendView[]> {
+    if (!isMyGo()) return [];
+    return MailService.listPendingSends();
   },
 
   async pickAttachments(): Promise<OutgoingAttachment[]> {
@@ -670,6 +700,11 @@ export const mailClient = {
   onMailUpdated(listener: (reason: string) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailUpdated.on(listener);
+  },
+
+  onSendQueueUpdated(listener: (payload: SendQueueUpdatedPayload) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.mailSendQueueUpdated.on(listener);
   },
 
   onSnoozeWoken(listener: (payload: SnoozeWokenPayload) => void): () => void {

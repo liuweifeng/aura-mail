@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Folder as FolderIcon, FolderInput, FolderPlus, Loader2, Pencil, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { ComposeContext, ComposeDraftModal } from './components/ComposeDraftModal';
+import type { ComposeRecovery } from './components/ComposeDraftModal';
+import { SendQueueToast } from './components/SendQueueToast';
 import { MailDetailPane } from './components/MailDetailPane';
 import { MailListPane } from './components/MailListPane';
 import { MailSidebar, SettingsSection, SidebarView } from './components/MailSidebar';
@@ -28,6 +30,8 @@ import {
   AttachmentMeta,
   CacheStats,
   CategoryPreset,
+  DraftAttachmentRef,
+  EnqueueSendInput,
   Folder,
   formatRecipientEntry,
   ForwardMailInput,
@@ -40,9 +44,11 @@ import {
   MenuBarSnapshot,
   MessageDetail,
   MessageSummary,
+  PendingSendView,
   ReplyMailInput,
   SearchResult,
   SendMailInput,
+  SendQueueUpdatedPayload,
   TodayBriefingData,
   AIUnavailableState,
   WaitingFollowUpItem,
@@ -81,6 +87,15 @@ import {
   shouldMarkReadOnOpen,
 } from './services/progressiveDisclosure';
 import { formatSnoozeLabel } from './services/snoozePresets';
+import {
+  applyPendingSendList,
+  applySendQueueEvent,
+  buildRestoredComposeFromCancel,
+  createRecoveryFromPendingView,
+  dismissSendQueueFailure,
+  withoutSendQueueItem,
+} from './services/sendQueue';
+import type { ComposeRecoveryLike, SendQueueFailure, SendQueueUiState } from './services/sendQueue';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -252,6 +267,9 @@ export function App() {
   const committedSearchQueryRef = useRef('');
   const draftsRef = useRef(drafts);
   const serverDraftsRef = useRef(serverDrafts);
+  const foldersRef = useRef(folders);
+  const sendQueueRecoveryRef = useRef<Map<string, ComposeRecoveryLike>>(new Map());
+  const failedSendRecoveryRef = useRef<Map<string, ComposeRecoveryLike>>(new Map());
   const metadataReadyRef = useRef(metadataReady);
   const metadataReqIdRef = useRef(0);
   const foldersReqIdRef = useRef(0);
@@ -268,6 +286,7 @@ export function App() {
   committedSearchQueryRef.current = committedSearchQuery;
   draftsRef.current = drafts;
   serverDraftsRef.current = serverDrafts;
+  foldersRef.current = folders;
   metadataReadyRef.current = metadataReady;
 
   // 再次打开同一封邮件时直接显示这次运行里的译文，不自动发起新的翻译。
@@ -421,6 +440,12 @@ export function App() {
   const showToast = useCallback((text: string) => {
     setToast(text);
   }, []);
+
+  // Undo Send 延迟发送队列 UI 状态（活跃倒计时条目 + 失败警示条）
+  const [sendQueueUi, setSendQueueUi] = useState<SendQueueUiState>(() => ({
+    active: [],
+    failures: [],
+  }));
 
   useEffect(() => {
     if (!toast) return;
@@ -2345,6 +2370,209 @@ export function App() {
     [folders, refreshMessages, refreshMetadata, showToast]
   );
 
+  // ---- Undo Send 延迟发送队列接线 ----
+
+  const handleQueueSend = useCallback(
+    async (input: EnqueueSendInput, recovery: ComposeRecovery): Promise<PendingSendView> => {
+      const view = await mailClient.queueSendMail(input);
+      sendQueueRecoveryRef.current.set(view.id, recovery);
+      setSendQueueUi((prev) => {
+        const nextItems = [...prev.active.filter((it) => it.id !== view.id), view];
+        return applySendQueueEvent(prev, {
+          item: view,
+          items: nextItems,
+          activeCount: nextItems.length,
+          timestamp: view.createdAtMs || Date.now(),
+        });
+      });
+      const updatedDrafts = await mailClient.listDrafts().catch(() => null);
+      if (updatedDrafts) setDrafts(updatedDrafts);
+      return view;
+    },
+    []
+  );
+
+  const handleSendQueueUpdated = useCallback(
+    (payload: SendQueueUpdatedPayload) => {
+      if (!payload) return;
+      setSendQueueUi((prev) => applySendQueueEvent(prev, payload));
+      const item = payload.item;
+      if (!item) return;
+      if (item.state === 'sent') {
+        sendQueueRecoveryRef.current.delete(item.id);
+        showToast('邮件已发送');
+        void mailClient.listDrafts().then(setDrafts).catch(() => {});
+        const sentFolder = foldersRef.current.find(
+          (f) => f.accountId === item.accountId && f.folderType === 'sent'
+        );
+        if (sentFolder) {
+          void mailClient
+            .syncFolder(item.accountId, sentFolder.id)
+            .then(() => {
+              void refreshMetadata();
+              void refreshMessages();
+            })
+            .catch(() => {});
+        }
+      } else if (item.state === 'failed') {
+        const recovery =
+          sendQueueRecoveryRef.current.get(item.id) ?? createRecoveryFromPendingView(item);
+        failedSendRecoveryRef.current.set(item.id, recovery);
+        sendQueueRecoveryRef.current.delete(item.id);
+        void mailClient.listDrafts().then(setDrafts).catch(() => {});
+      } else if (item.state === 'canceled') {
+        sendQueueRecoveryRef.current.delete(item.id);
+        void mailClient.listDrafts().then(setDrafts).catch(() => {});
+      }
+    },
+    [refreshMessages, refreshMetadata, showToast]
+  );
+
+  const handleCancelQueuedSend = useCallback(
+    async (queueId: string) => {
+      // 事件推送可能先于 IPC 返回，提前取走本地恢复快照避免被 canceled 事件清理。
+      const recovery = sendQueueRecoveryRef.current.get(queueId);
+      try {
+        const result = await mailClient.cancelQueuedSend(queueId);
+        if (!result.cancelled) {
+          showToast(result.reason || '邮件已进入发送通道，无法撤销');
+          return;
+        }
+        const restored = buildRestoredComposeFromCancel(result, recovery);
+        sendQueueRecoveryRef.current.delete(queueId);
+        setSendQueueUi((prev) => withoutSendQueueItem(prev, queueId));
+        if (!restored) {
+          showToast('已撤销发送');
+          return;
+        }
+        setComposeCtx({
+          mode: restored.mode,
+          replyToMessageId: restored.replyToMessageId,
+          quotedMessage: recovery?.quotedMessage as MessageDetail | undefined,
+          draft: {
+            id: restored.draft.id,
+            accountId: restored.draft.accountId,
+            replyToMessageId: restored.draft.replyToMessageId,
+            to: restored.draft.to,
+            cc: restored.draft.cc,
+            bcc: restored.draft.bcc,
+            subject: restored.draft.subject,
+            body: restored.draft.body,
+            remoteId: restored.draft.remoteId || '',
+            syncedToServer: Boolean(restored.draft.syncedToServer),
+            updatedAt: restored.draft.updatedAt || Date.now(),
+            attachments: restored.draft.attachments as DraftAttachmentRef[] | undefined,
+          },
+          restore: {
+            attachments: restored.attachments,
+            inlineImages: restored.inlineImages,
+            highImportance: restored.highImportance,
+            includeRichSignature: restored.includeRichSignature,
+            editorMode: restored.editorMode,
+          },
+        });
+        setComposeOpen(true);
+        const updatedDrafts = await mailClient.listDrafts().catch(() => null);
+        if (updatedDrafts) setDrafts(updatedDrafts);
+        showToast('已撤销发送，已返回撰写窗口');
+      } catch (err) {
+        showToast(err instanceof Error ? `撤销发送失败：${err.message}` : '撤销发送失败');
+      }
+    },
+    [showToast]
+  );
+
+  const handleSendQueuedNow = useCallback(
+    async (queueId: string) => {
+      try {
+        await mailClient.sendQueuedNow(queueId);
+        setSendQueueUi((prev) => ({
+          ...prev,
+          active: prev.active.map((it) =>
+            it.id === queueId ? { ...it, state: 'dispatching' as const } : it
+          ),
+        }));
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '立即发送失败');
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenFailedSendDraft = useCallback(
+    async (failure: SendQueueFailure) => {
+      const recovery = failedSendRecoveryRef.current.get(failure.queueId);
+      try {
+        const list = await mailClient.listDrafts();
+        setDrafts(list);
+        const draft = list.find((item) => item.id === failure.draftId);
+        const restored = buildRestoredComposeFromCancel(
+          {
+            cancelled: true,
+            draftId: failure.draftId,
+            draft: draft ?? recovery?.draft,
+          },
+          recovery
+        );
+        failedSendRecoveryRef.current.delete(failure.queueId);
+        setSendQueueUi((prev) => dismissSendQueueFailure(prev, failure.queueId));
+        if (!restored) {
+          showToast('未找到保留的草稿');
+          return;
+        }
+        setComposeCtx({
+          mode: restored.mode,
+          replyToMessageId: restored.replyToMessageId,
+          quotedMessage: recovery?.quotedMessage as MessageDetail | undefined,
+          draft: {
+            id: restored.draft.id,
+            accountId: restored.draft.accountId,
+            replyToMessageId: restored.draft.replyToMessageId,
+            to: restored.draft.to,
+            cc: restored.draft.cc,
+            bcc: restored.draft.bcc,
+            subject: restored.draft.subject,
+            body: restored.draft.body,
+            remoteId: restored.draft.remoteId || '',
+            syncedToServer: Boolean(restored.draft.syncedToServer),
+            updatedAt: restored.draft.updatedAt || Date.now(),
+            attachments: restored.draft.attachments as DraftAttachmentRef[] | undefined,
+          },
+          restore: {
+            attachments: restored.attachments,
+            inlineImages: restored.inlineImages,
+            highImportance: restored.highImportance,
+            includeRichSignature: restored.includeRichSignature,
+            editorMode: restored.editorMode,
+          },
+        });
+        setComposeOpen(true);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '打开草稿失败');
+      }
+    },
+    [showToast]
+  );
+
+  const handleDismissSendFailure = useCallback((queueId: string) => {
+    failedSendRecoveryRef.current.delete(queueId);
+    setSendQueueUi((prev) => dismissSendQueueFailure(prev, queueId));
+  }, []);
+
+  useEffect(() => {
+    const off = mailClient.onSendQueueUpdated((payload) => {
+      handleSendQueueUpdated(payload);
+    });
+    void mailClient
+      .listPendingSends()
+      .then((items) => {
+        if (!Array.isArray(items) || items.length === 0) return;
+        setSendQueueUi((prev) => applyPendingSendList(prev, items));
+      })
+      .catch(() => {});
+    return off;
+  }, [handleSendQueueUpdated]);
+
   const handleDeleteDraft = useCallback(
     async (draftId: string) => {
       await mailClient.deleteLocalDraft(draftId);
@@ -3220,6 +3448,7 @@ export function App() {
         onSendMail={handleSendMail}
         onReplyMail={handleReplyMail}
         onForwardMail={handleForwardMail}
+        onQueueSend={handleQueueSend}
         onOpenAccountSettings={() => {
           setSettingsSection('accounts');
           setSettingsOpen(true);
@@ -3529,6 +3758,16 @@ export function App() {
         </div>
       </div>
       </Portal>
+
+      {/* Undo Send 延迟发送队列倒计时与失败警示 */}
+      <SendQueueToast
+        items={sendQueueUi.active}
+        failures={sendQueueUi.failures}
+        onCancel={(queueId) => void handleCancelQueuedSend(queueId)}
+        onSendNow={(queueId) => void handleSendQueuedNow(queueId)}
+        onOpenDraft={(failure) => void handleOpenFailedSendDraft(failure)}
+        onDismissFailure={handleDismissSendFailure}
+      />
 
       {/* 轻提示 Toast */}
       {toast && (

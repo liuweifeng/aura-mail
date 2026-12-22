@@ -189,6 +189,16 @@ export interface CacheStats {
   defaultMaxBodyCacheMB: number;
 }
 
+/** CancelSendResult 是撤销延迟发送的结果；进入 dispatching 后 cancelled 为 false 并附带中文提示。 */
+export interface CancelSendResult {
+  cancelled: boolean;
+  reason?: string;
+  queueId: string;
+  draftId?: string;
+  draft?: LocalDraft;
+  snapshot?: QueuedSendSnapshot;
+}
+
 /** CategoryPreset 表示 Exchange 分类标签预设（含从 EWS CategoryList 同步的语义色）。 */
 export interface CategoryPreset {
   name: string;
@@ -284,6 +294,22 @@ export interface EWSConnectInput {
 export interface EmailAddress {
   name: string;
   email: string;
+}
+
+/** EnqueueSendInput 是前端显式触发延迟发送的统一入队载荷，统一承载发送、回复、回复全部与转发。 */
+export interface EnqueueSendInput {
+  /** send | reply | reply-all | forward */
+  kind: string;
+  idempotencyKey: string;
+  sendMailInput?: SendMailInput;
+  replyMailInput?: ReplyMailInput;
+  forwardMailInput?: ForwardMailInput;
+  /** 撤销恢复用本地附件元信息 */
+  attachments?: OutgoingAttachment[];
+  /** 撤销恢复用内联图元信息 */
+  inlineAttachments?: InlineAttachmentInput[];
+  /** 撤销恢复用的原始编辑区正文（不改变实际发信 HTML） */
+  draftBody?: string;
 }
 
 /**
@@ -734,6 +760,26 @@ export interface OutgoingAttachment {
   contentType: string;
 }
 
+/** PendingSendView 是前端可见的脱敏队列条目视图，不含正文与附件二进制。 */
+export interface PendingSendView {
+  id: string;
+  idempotencyKey?: string;
+  kind: string;
+  accountId: string;
+  draftId: string;
+  messageId?: string;
+  replyAll?: boolean;
+  subject: string;
+  toSummary: string[];
+  sendAtMs: number;
+  createdAtMs: number;
+  dispatchedAtMs?: number;
+  state: SendQueueState;
+  error?: string;
+  attachments?: OutgoingAttachment[];
+  inlineAttachments?: InlineAttachmentInput[];
+}
+
 /** PushStatus 描述单个账号实时推送（EAS Ping）的当前运行状态，供设置页展示。 */
 export interface PushStatus {
   accountId: string;
@@ -743,6 +789,25 @@ export interface PushStatus {
   heartbeatSec?: number;
   lastEventAt?: number;
   lastError?: string;
+}
+
+/** QueuedSendSnapshot 是撤销延迟发送时返回的可恢复撰写快照（含收件人、正文与附件元信息）。 */
+export interface QueuedSendSnapshot {
+  kind: string;
+  accountId: string;
+  draftId: string;
+  messageId?: string;
+  replyAll?: boolean;
+  to?: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+  bodyHtml?: string;
+  importance?: string;
+  attachmentPaths?: string[];
+  attachments?: OutgoingAttachment[];
+  inlineAttachments?: InlineAttachmentInput[];
 }
 
 /** ReadStateCommit 是已提交的本地读态，与远端写回结果无关。 */
@@ -836,6 +901,17 @@ export interface SendMailInput {
   attachmentPaths?: string[];
   inlineAttachments?: InlineAttachmentInput[];
   draftId?: string;
+}
+
+/** SendQueueState 表示延迟发送队列条目的生命周期状态：queued -> canceled | dispatching -> sent | failed。 */
+export type SendQueueState = "queued" | "canceled" | "dispatching" | "sent" | "failed";
+
+/** SendQueueUpdatedPayload 推送队列变化：Item 为本次变化条目，Items 为当前仍活跃（queued / dispatching）条目。 */
+export interface SendQueueUpdatedPayload {
+  item?: PendingSendView;
+  items: PendingSendView[];
+  activeCount: number;
+  timestamp: number;
 }
 
 /** SendSettings 控制发信前防呆与延迟发送缓冲偏好，持久化在 app_meta 的 send_settings 键。 */
@@ -1021,6 +1097,13 @@ export const MailService = {
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
   /** BuildMCPClientSnippet 按需从钥匙串读取 Token 并组装客户端接入片段，仅供用户点击复制时一次性写入剪贴板。 */
   buildMCPClientSnippet: bind<[string], string>("MailService.BuildMCPClientSnippet", (format: string) => [format]),
+  /** CancelAllOnQuit 在应用退出前原子取消全部 queued 任务并保留草稿，返回被取消数量；绝不静默偷发。 */
+  cancelAllOnQuit: bind<[], number>("MailService.CancelAllOnQuit", () => []),
+  /**
+   * CancelQueuedSend 原子取消仍在撤销窗口内的任务；与到期派发竞争同一把互斥锁，严格互补。
+   * 进入 dispatching 后返回 cancelled=false 与中文提示，避免“点撤销但邮件已发出”的假撤销。
+   */
+  cancelQueuedSend: bind<[string], CancelSendResult>("MailService.CancelQueuedSend", (queueID: string) => [queueID]),
   /** ClearAccountEASFallback 解绑指定 EWS 账号的外网免 VPN ActiveSync 备用通道。 */
   clearAccountEASFallback: bind<[string], Account>("MailService.ClearAccountEASFallback", (accountID: string) => [accountID]),
   clearAttachmentCache: bind<[], CacheStats>("MailService.ClearAttachmentCache", () => []),
@@ -1091,6 +1174,8 @@ export const MailService = {
   getSyncSettings: bind<[], SyncSettings>("MailService.GetSyncSettings", () => []),
   /** GetTodayBriefing 基于本地 SQLite 与 System 1 分流结果毫秒级组装「今日聚焦」简报。 */
   getTodayBriefing: bind<[string], TodayBriefingData>("MailService.GetTodayBriefing", (accountID: string) => [accountID]),
+  /** HasPendingQueuedSends 返回是否仍有尚在撤销窗口内（queued）的待发任务。 */
+  hasPendingQueuedSends: bind<[], boolean>("MailService.HasPendingQueuedSends", () => []),
   /** HideMenuBarPanel 供菜单栏面板在按 Esc 等场景下收起 Popover。 */
   hideMenuBarPanel: bind<[], void>("MailService.HideMenuBarPanel", () => []),
   /** InspectLocalFiles 读取本地文件元信息并校验单文件与总大小上限。 */
@@ -1106,6 +1191,8 @@ export const MailService = {
   listMCPAuditLogs: bind<[number], MCPAuditLog[]>("MailService.ListMCPAuditLogs", (limit: number) => [limit]),
   /** ListMessages 从本地 SQLite 毫秒级读取邮件列表并附带双层 AI 决策元数据。 */
   listMessages: bind<[MessageListQuery], MessageSummary[]>("MailService.ListMessages", (query: MessageListQuery) => [query]),
+  /** 返回待发队列当前活跃条目（queued / dispatching），供前端重新挂载时恢复 Toast。 */
+  listPendingSends: bind<[], PendingSendView[]>("MailService.ListPendingSends", () => []),
   /** ListServerDrafts 返回已同步到本地索引的服务器「草稿箱（drafts）」邮件列表，用于与本地草稿合并展示并支持直接续写。 */
   listServerDrafts: bind<[string], MessageSummary[]>("MailService.ListServerDrafts", (accountID: string) => [accountID]),
   /** LoadOlderMessages 按需向服务器翻页加载更早批次的邮件元数据（解决大邮箱不强迫一次拉全量的问题）。 */
@@ -1141,6 +1228,11 @@ export const MailService = {
   pickAttachments: bind<[], OutgoingAttachment[]>("MailService.PickAttachments", () => []),
   /** PrintMailHTML 打开独立邮件打印预览窗并调用 macOS 原生打印面板（WKWebView 不响应前端 window.print()）。 */
   printMailHTML: bind<[string, string], void>("MailService.PrintMailHTML", (title: string, htmlContent: string) => [title, htmlContent]),
+  /**
+   * QueueSendMail 将一次显式人工发送请求放入受控延迟缓冲队列，返回脱敏视图。
+   * 幂等键在 10 分钟内重复提交会被直接拒绝，防止连点或 IPC 重试造成重复投递。
+   */
+  queueSendMail: bind<[EnqueueSendInput], PendingSendView>("MailService.QueueSendMail", (input: EnqueueSendInput) => [input]),
   /** RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点，并联动更新顶部菜单栏徽标。 */
   refreshDockBadge: bind<[], void>("MailService.RefreshDockBadge", () => []),
   /**
@@ -1185,6 +1277,8 @@ export const MailService = {
   searchMessages: bind<[SearchRequest], SearchResult>("MailService.SearchMessages", (req: SearchRequest) => [req]),
   /** SendMail 由用户在界面显式触发发送新邮件（支持 Markdown 渲染 HTML、内联截图、抄送、密送与附件），并自动保存副本到服务器「已发送邮件」。 */
   sendMail: bind<[SendMailInput], void>("MailService.SendMail", (input: SendMailInput) => [input]),
+  /** SendQueuedNow 跳过剩余等待立即派发，同样经互斥锁原子 CAS 从 queued 进入 dispatching。 */
+  sendQueuedNow: bind<[string], void>("MailService.SendQueuedNow", (queueID: string) => [queueID]),
   /** SetAccountMCPAccessible 显式授权或撤销单个账号的 MCP 读取权限。 */
   setAccountMCPAccessible: bind<[string, boolean], Account>("MailService.SetAccountMCPAccessible", (accountID: string, accessible: boolean) => [accountID, accessible]),
   /** SetAccountPaused 暂停或恢复指定账号的使用（暂停后停止一切同步、排除出聚合视图并拦截写操作，同时完整保留本地缓存与钥匙串凭据）。 */
@@ -1265,6 +1359,8 @@ export const UpdaterService = {
 export const events = {
   /** AIUnavailableChanged 在「AI 服务暂不可用 / 已恢复」状态翻转时通知前端刷新中性提示（设置页与今日聚焦共用）。 */
   aiUnavailable: event<AIUnavailableState | null>("ai:unavailable"),
+  /** SendQueueUpdated 在延迟发送队列条目状态变化或队列内容变化时推送给主窗口前端。 */
+  mailSendQueueUpdated: event<SendQueueUpdatedPayload>("mail:send-queue-updated"),
   /** SyncProgress 向前端广播同步进度事件。 */
   mailSyncProgress: event<SyncProgressEvent>("mail:sync-progress"),
   /** MailUpdated 在后台静默轮询发现新邮件时通知前端无感刷新。 */

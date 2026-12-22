@@ -45,6 +45,7 @@ import {
 } from '../services/mailClient';
 import { SettingsSection } from './MailSidebar';
 import { useRemoteImageSettings } from '../services/remoteImages';
+import { UNDO_SEND_SECONDS_OPTIONS } from '../services/sendQueue';
 
 interface SettingsModalProps {
   open: boolean;
@@ -1668,6 +1669,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
                 <div className="space-y-2">
                   <div className="px-1 text-[12px] font-semibold text-zinc-700">发信保护</div>
+                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-black/[0.08] bg-white px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <div className="min-w-[200px] flex-1">
+                      <div className="text-[13px] font-semibold text-zinc-900">撤销发送缓冲</div>
+                      <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
+                        发送后先在本机延迟几秒再真正提交，倒计时期间可以「撤销」返回撰写窗口；关闭后立即发送。
+                      </p>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="撤销发送缓冲时长"
+                      className="inline-flex shrink-0 items-center rounded-xl bg-black/[0.05] p-0.5"
+                    >
+                      {UNDO_SEND_SECONDS_OPTIONS.map((seconds) => {
+                        const active = sendSettings.undoSendSeconds === seconds;
+                        return (
+                          <button
+                            key={seconds}
+                            type="button"
+                            aria-pressed={active}
+                            disabled={savingSendSettings}
+                            onClick={() => void updateSendSettings({ undoSendSeconds: seconds })}
+                            className={`rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition disabled:opacity-60 ${
+                              active
+                                ? 'bg-white text-zinc-900 shadow-xs'
+                                : 'text-zinc-600 hover:text-zinc-900'
+                            }`}
+                          >
+                            {seconds === 0 ? '关闭' : `${seconds} 秒`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
                   <div className="flex items-center justify-between gap-5 rounded-2xl border border-black/[0.08] bg-white px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                     <div>
                       <div className="text-[13px] font-semibold text-zinc-900">提示可能遗漏附件</div>

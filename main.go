@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net/url"
 	"strings"
@@ -150,13 +151,56 @@ func main() {
 	}
 	menuBar := newMenuBarController(mailService, &mainWin, bringMainWindowToFront)
 
-	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
-		quitting.Store(true)
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		// 退出保护：尚有处于撤销窗口内（queued）的延迟发送时，立即取消并保留草稿，绝不静默偷发。
+		if e.SessionEnding {
+			mailService.CancelAllOnQuit()
+			quitting.Store(true)
+			return
+		}
+		if quitting.Load() {
+			// 已由用户确认退出：兜底再清理一次，防止确认框期间新入队的任务被带出进程。
+			mailService.CancelAllOnQuit()
+			return
+		}
+		if !mailService.HasPendingQueuedSends() {
+			quitting.Store(true)
+			return
+		}
+		e.PreventDefault()
+		canceled := mailService.CancelAllOnQuit()
+		if canceled == 0 {
+			quitting.Store(true)
+			mygo.App.Quit()
+			return
+		}
+		// 对话框必须在 goroutine 中调用：OnBeforeQuit 运行在主线程，直接阻塞会卡住事件循环。
+		go func() {
+			result, err := mygo.Dialog.Message(mygo.MessageOptions{
+				Type:               mygo.MessageWarning,
+				Title:              "有邮件尚在撤销窗口内",
+				Message:            fmt.Sprintf("有 %d 封邮件尚在撤销窗口内，已安全保留至草稿箱，不会在退出后发出", canceled),
+				Detail:             "选择「退出应用」立即退出；选择「返回应用」可继续编辑或重新发送草稿。",
+				Buttons:            []string{"退出应用", "返回应用"},
+				DefaultButton:      1,
+				CancelButton:       1,
+				DestructiveButtons: []int{0},
+			})
+			if err != nil {
+				log.Printf("send-queue: 退出确认对话框失败: %v", err)
+				return
+			}
+			if result.Button == 0 {
+				quitting.Store(true)
+				mygo.App.Quit()
+			}
+		}()
 	})
 	mygo.App.OnQuitCanceled(func() {
 		quitting.Store(false)
 	})
 	mygo.App.OnQuit(func() {
+		mailService.CancelAllOnQuit()
 		menuBar.destroy()
 	})
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {
