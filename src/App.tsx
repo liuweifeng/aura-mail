@@ -6,10 +6,12 @@ import { MailListPane } from './components/MailListPane';
 import { MailSidebar, SettingsSection, SidebarView } from './components/MailSidebar';
 import { SettingsModal } from './components/SettingsModal';
 import { TodayBriefingPane } from './components/TodayBriefingPane';
+import { SnoozePopover } from './components/SnoozePopover';
 import { FLOATING_HOST_ID, Portal, Z_LAYER } from './components/FloatingLayer';
 import { useCommandHints } from './hooks/useCommandHints';
 import { isRemoteImagesAllowedForMessage, loadRemoteImageSettings } from './services/remoteImages';
 import { loadTypographySettings } from './services/typography';
+import { shouldHandleGlobalEscape } from './services/escapeKey';
 import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools';
 import { useListPaneWidth } from './hooks/useListPaneWidth';
 import { useUpdater } from './hooks/useUpdater';
@@ -90,6 +92,7 @@ import {
   ClassificationCorrectionDialog,
   ClassificationCorrectionSubmit,
 } from './components/ClassificationCorrectionDialog';
+import { formatSnoozeLabel } from './services/snoozePresets';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -202,6 +205,12 @@ export function App() {
 
   const [selectedMessageId, setSelectedMessageId] = useState<string | null>(null);
   const [selectedSummary, setSelectedSummary] = useState<MessageSummary | null>(null);
+  const [snoozePicker, setSnoozePicker] = useState<{
+    messageId: string;
+    subject: string;
+    currentUntil: string;
+    anchorRect?: DOMRect;
+  } | null>(null);
   // 当前 messages / todayBriefing 对应的列表身份；null 表示这份列表还没加载完
   const [listLoadedKey, setListLoadedKey] = useState<string | null>(null);
   const [listLoadError, setListLoadError] = useState<string | null>(null);
@@ -723,7 +732,30 @@ export function App() {
     const offUpdated = mailClient.onMailUpdated((reason) => {
       if (reason === 'read-state') return;
       scheduleMetadataRefresh();
+      if (reason === 'snooze-wake') {
+        // 稍后到期 / 提前回复自动解除：静默刷新列表与今日聚焦，不抢占当前阅读区焦点
+        void refreshMessages();
+        return;
+      }
       void refreshMessages();
+    });
+    const offSnoozeWoken = mailClient.onSnoozeWoken((payload) => {
+      if (!payload || !Array.isArray(payload.messages) || payload.messages.length === 0) return;
+      const first = payload.messages[0];
+      const subjectText = (first.subject || '').trim() || '（无主题）';
+      if (payload.reason === 'reply') {
+        showToast(
+          payload.messages.length > 1
+            ? `对方已提前回复 ${payload.messages.length} 封稍后邮件，已移回收件箱`
+            : `对方已提前回复「${subjectText}」，已移回收件箱`
+        );
+        return;
+      }
+      showToast(
+        payload.messages.length > 1
+          ? `有 ${payload.messages.length} 封稍后邮件已到期，已移回收件箱`
+          : `「${subjectText}」已到稍后提醒时间，已移回收件箱`
+      );
     });
     const offReadCommitted = mailClient.onReadStateCommitted((commits) => {
       for (const commit of commits) {
@@ -743,10 +775,18 @@ export function App() {
     return () => {
       offProgress();
       offUpdated();
+      offSnoozeWoken();
       offReadCommitted();
       offAIUnavailable();
     };
-  }, [applyReadStateLocally, readCommits, refreshFoldersOnly, refreshMessages, scheduleMetadataRefresh]);
+  }, [
+    applyReadStateLocally,
+    readCommits,
+    refreshFoldersOnly,
+    refreshMessages,
+    scheduleMetadataRefresh,
+    showToast,
+  ]);
 
   const messageInCurrentList = (messageId: string) => {
     const scope = activeQueryRef.current;
@@ -2002,12 +2042,53 @@ export function App() {
     [dismissSelection, refreshMessages, showToast]
   );
 
-  const handleSnoozeLocal = useCallback(
-    async (messageId: string) => {
-      await mailClient.setLocalSnoozed(messageId, '明天上午 09:00');
-      if (activeQueryRef.current.view !== 'snoozed') dismissSelection([messageId], 'current');
-      await refreshMessages();
-      showToast('已加入本地稍后处理（不影响服务器邮件）');
+  const handleOpenSnoozePicker = useCallback((messageId: string, anchorRect?: DOMRect) => {
+    const id = messageId.trim();
+    if (!id) return;
+    const candidates: (MessageSummary | null | undefined)[] = [
+      ...messagesRef.current,
+      ...(todayBriefingRef.current?.actionMessages ?? []),
+      ...(todayBriefingRef.current?.waitingItems ?? []).map((item) => item.message),
+      ...(todayBriefingRef.current?.noiseGroups ?? []).flatMap((group) => group.messages),
+      selectedSummaryRef.current,
+      messageDetailRef.current,
+    ];
+    const found = candidates.find((m) => m && m.id === id);
+    let rect = anchorRect;
+    if (!rect && typeof document !== 'undefined') {
+      const row = document.querySelector<HTMLElement>(
+        `[data-msg-id="${typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : id}"]`
+      );
+      if (row) rect = row.getBoundingClientRect();
+    }
+    setSnoozePicker({
+      messageId: id,
+      subject: found?.subject ?? '',
+      currentUntil: found?.localSnoozedUntil ?? '',
+      anchorRect: rect,
+    });
+  }, []);
+
+  const handleSnoozeCommit = useCallback(
+    async (messageId: string, untilRFC3339: string) => {
+      const id = messageId.trim();
+      if (!id) return;
+      const until = untilRFC3339.trim();
+      try {
+        await mailClient.setLocalSnoozed(id, until);
+        setSnoozePicker(null);
+        const view = activeQueryRef.current.view;
+        const leaves = until ? view !== 'snoozed' : view === 'snoozed';
+        if (leaves) dismissSelection([id], 'current');
+        await refreshMessages();
+        if (until) {
+          showToast(`已稍后至「${formatSnoozeLabel(until, new Date())}」（到期自动回到收件箱）`);
+        } else {
+          showToast('已取消稍后，已移回收件箱');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '设置稍后处理失败');
+      }
     },
     [dismissSelection, refreshMessages, showToast]
   );
@@ -2762,6 +2843,14 @@ export function App() {
       if (e.isComposing || e.keyCode === 229) {
         return;
       }
+      if (snoozePicker) {
+        // 稍后时间选择器打开期间拦截全局单键快捷键；Esc 关闭选择器本身
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSnoozePicker(null);
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         focusSearch();
@@ -2799,6 +2888,8 @@ export function App() {
         }
       }
       if (e.key === 'Escape') {
+        // 已被最上层提示（如发信防呆确认浮层）消费的 Esc 不再关闭下层界面
+        if (!shouldHandleGlobalEscape(e)) return;
         if (pendingDeleteMsgs.length > 0) setPendingDeleteMsgs([]);
         else if (pendingDeleteFolder) setPendingDeleteFolder(null);
         else if (folderDialog) setFolderDialog(null);
@@ -2912,7 +3003,7 @@ export function App() {
         void handleArchiveLocal(selectedMessageId, true);
       } else if (key === 'l' && selectedMessageId) {
         e.preventDefault();
-        void handleSnoozeLocal(selectedMessageId);
+        handleOpenSnoozePicker(selectedMessageId);
       } else if (key === 'r' && messageDetail) {
         e.preventDefault();
         handleOpenReply(messageDetail, false);
@@ -2940,8 +3031,8 @@ export function App() {
     handleArchiveLocal,
     handleExitTodayReading,
     handleOpenForward,
+    handleOpenSnoozePicker,
     handleOpenReply,
-    handleSnoozeLocal,
     handleSyncAllOrActive,
     handleToggleStar,
     loadMessageDetail,
@@ -2954,6 +3045,7 @@ export function App() {
     searchResult,
     selectedMessageId,
     settingsOpen,
+    snoozePicker,
     todayBriefing,
   ]);
 
@@ -2991,6 +3083,7 @@ export function App() {
   const hasBlockingModal =
     settingsOpen ||
     composeOpen ||
+    Boolean(snoozePicker) ||
     pendingDeleteMsgs.length > 0 ||
     Boolean(pendingDeleteFolder) ||
     Boolean(folderDialog) ||
@@ -3110,7 +3203,7 @@ export function App() {
               onRunTriage={(force) => void handleRunAITriage(force)}
               onRefresh={() => void refreshTodayBriefing()}
               onArchiveLocal={(id) => void handleArchiveLocal(id, true)}
-              onSnoozeLocal={(id) => void handleSnoozeLocal(id)}
+              onOpenSnoozePicker={handleOpenSnoozePicker}
               onArchiveGroup={(ids) => void handleArchiveGroup(ids)}
               onComposeFollowUp={handleComposeFollowUp}
               classificationRules={classificationRules}
@@ -3148,7 +3241,7 @@ export function App() {
             onToggleStar={(id) => void handleToggleStar(id)}
             onToggleRead={(id, isRead) => void handleToggleRead(id, isRead)}
             onArchiveLocal={(id, archived) => void handleArchiveLocal(id, archived)}
-            onSnoozeLocal={(id) => void handleSnoozeLocal(id)}
+            onOpenSnoozePicker={handleOpenSnoozePicker}
             onRequestDelete={(msgs) => setPendingDeleteMsgs(msgs)}
             onRequestMove={(msgs) => {
               setMoveFilter('');
@@ -3255,7 +3348,7 @@ export function App() {
             onUpdateCategories={handleUpdateCategories}
             onRespondMeeting={handleRespondMeeting}
             onArchiveLocal={(id, archived) => void handleArchiveLocal(id, archived)}
-            onSnoozeLocal={(id) => void handleSnoozeLocal(id)}
+            onOpenSnoozePicker={handleOpenSnoozePicker}
             onToggleRead={(id, isRead) => void handleToggleRead(id, isRead)}
             onReply={(detail, replyAll, initialDraftBody) =>
               handleOpenReply(detail, replyAll, initialDraftBody)
@@ -3645,6 +3738,16 @@ export function App() {
           </Portal>
         );
       })()}
+
+      <SnoozePopover
+        open={Boolean(snoozePicker)}
+        messageId={snoozePicker?.messageId ?? ''}
+        subject={snoozePicker?.subject ?? ''}
+        currentUntil={snoozePicker?.currentUntil ?? ''}
+        anchorRect={snoozePicker?.anchorRect ?? null}
+        onClose={() => setSnoozePicker(null)}
+        onSnoozeCommit={(messageId, until) => void handleSnoozeCommit(messageId, until)}
+      />
 
       {/* 长按 Command 键时浮现的底部轻量导航快捷键提示 */}
       <Portal>

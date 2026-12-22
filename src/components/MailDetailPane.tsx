@@ -125,7 +125,7 @@ interface MailDetailPaneProps {
     response: 'accept' | 'tentative' | 'decline'
   ) => Promise<void>;
   onArchiveLocal: (messageId: string, archived: boolean) => void;
-  onSnoozeLocal: (messageId: string) => void;
+  onOpenSnoozePicker: (messageId: string, anchorRect?: DOMRect) => void;
   onToggleRead: (messageId: string, isRead: boolean) => void;
   onReply: (detail: MessageDetail, replyAll: boolean, initialDraftBody?: string) => void;
   onForward: (detail: MessageDetail) => void;
@@ -645,7 +645,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   onUpdateCategories,
   onRespondMeeting,
   onArchiveLocal,
-  onSnoozeLocal,
+  onOpenSnoozePicker,
   onToggleRead,
   onReply,
   onForward,
@@ -1396,10 +1396,10 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   moreMenuItems.push(
     {
       id: 'more-snooze',
-      label: '稍后处理',
+      label: current.localSnoozedUntil ? '更改稍后处理时间…' : '稍后处理',
       icon: <Clock className="h-3.5 w-3.5" />,
       shortcut: 'L',
-      onSelect: () => onSnoozeLocal(current.id),
+      onSelect: () => onOpenSnoozePicker(current.id),
     },
     {
       id: 'more-archive',

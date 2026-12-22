@@ -23,6 +23,7 @@ import {
   shouldHideMenuBarOnKey,
 } from '../services/menubarHelpers';
 import { AIUnavailableHint } from '../components/AIUnavailableHint';
+import { buildSnoozePresets } from '../services/snoozePresets';
 
 /**
  * macOS 顶部菜单栏原生 Popover 面板（Ambient Inbox）。
@@ -151,16 +152,23 @@ export function MenuBarApp() {
     }
   };
 
-  const handleSnoozeSingle = async (item: MenuBarActionItem) => {
+  const handleSnoozeSingle = async (
+    item: MenuBarActionItem,
+    presetId: 'three-hours' | 'tomorrow-morning' = 'three-hours'
+  ) => {
     if (!item.messageId) return;
+    const preset = buildSnoozePresets(new Date()).find((p) => p.id === presetId);
+    if (!preset) {
+      showToast('未找到可用的稍后时间');
+      return;
+    }
     setBusyActionId(item.id);
     try {
-      const until = new Date(Date.now() + 3 * 3600 * 1000).toISOString();
-      await mailClient.setLocalSnoozed(item.messageId, until);
+      await mailClient.setLocalSnoozed(item.messageId, preset.until);
       await loadSnapshot();
-      showToast('已推迟 3 小时提醒');
-    } catch {
-      showToast('推迟失败');
+      showToast(presetId === 'tomorrow-morning' ? '已稍后至明早 09:00' : '已推迟 3 小时提醒');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '推迟失败');
     } finally {
       setBusyActionId(null);
     }
@@ -386,16 +394,32 @@ export function MenuBarApp() {
                               >
                                 <Check className="h-3 w-3" />
                               </button>
-                              <button
-                                type="button"
-                                disabled={busy}
-                                onClick={() => void handleSnoozeSingle(item)}
-                                title="稍后 3 小时提醒"
-                                aria-label="稍后 3 小时提醒"
-                                className="flex h-6 w-6 items-center justify-center rounded-lg border border-black/[0.06] bg-white text-zinc-500 transition hover:bg-amber-50 hover:text-amber-600"
-                              >
-                                <Clock className="h-3 w-3" />
-                              </button>
+                              <div className="group/snooze relative">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleSnoozeSingle(item, 'three-hours')}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    void handleSnoozeSingle(item, 'tomorrow-morning');
+                                  }}
+                                  title="稍后 3 小时提醒（右键：明早 09:00）"
+                                  aria-label="稍后 3 小时提醒（右键可稍后至明早 09:00）"
+                                  className="flex h-6 w-6 items-center justify-center rounded-lg border border-black/[0.06] bg-white text-zinc-500 transition hover:bg-amber-50 hover:text-amber-600 disabled:opacity-50"
+                                >
+                                  <Clock className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleSnoozeSingle(item, 'tomorrow-morning')}
+                                  title="明早 09:00 提醒"
+                                  aria-label="稍后至明早 09:00 提醒"
+                                  className="pointer-events-none absolute right-0 bottom-full z-20 mb-1 whitespace-nowrap rounded-lg border border-black/[0.08] bg-white px-2 py-1 text-[10px] font-medium text-zinc-700 opacity-0 shadow-md transition group-hover/snooze:pointer-events-auto group-hover/snooze:opacity-100 group-focus-within/snooze:pointer-events-auto group-focus-within/snooze:opacity-100"
+                                >
+                                  明早 09:00
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>

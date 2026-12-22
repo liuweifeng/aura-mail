@@ -64,6 +64,8 @@ import {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendSettings,
+  SnoozeWokenPayload,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -136,6 +138,8 @@ export type {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendSettings,
+  SnoozeWokenPayload,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -636,6 +640,18 @@ export const mailClient = {
     return MailService.updateSyncSettings(settings);
   },
 
+  async getSendSettings(): Promise<SendSettings> {
+    if (!isMyGo()) {
+      return { undoSendSeconds: 8, warnMissingAttachment: true, warnExternalRecipients: true };
+    }
+    return MailService.getSendSettings();
+  },
+
+  async updateSendSettings(settings: SendSettings): Promise<SendSettings> {
+    if (!isMyGo()) return settings;
+    return MailService.updateSendSettings(settings);
+  },
+
   async suggestContacts(accountId: string, query: string): Promise<ContactSuggestion[]> {
     if (!isMyGo()) return [];
     return MailService.suggestContacts(accountId, query);
@@ -685,6 +701,11 @@ export const mailClient = {
   onMailUpdated(listener: (reason: string) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailUpdated.on(listener);
+  },
+
+  onSnoozeWoken(listener: (payload: SnoozeWokenPayload) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.mailSnoozeWoken.on(listener);
   },
 
   onNotificationClick(listener: (messageId: string) => void): () => void {

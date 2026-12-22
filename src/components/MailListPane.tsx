@@ -54,6 +54,7 @@ import { SidebarView } from './MailSidebar';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { closeAllFloatingLayers } from './FloatingLayer';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { formatSnoozeLabel } from '../services/snoozePresets';
 
 interface MailListPaneProps {
   activeView: SidebarView;
@@ -83,7 +84,7 @@ interface MailListPaneProps {
   onToggleStar: (messageId: string) => void;
   onToggleRead: (messageId: string, isRead: boolean) => void;
   onArchiveLocal: (messageId: string, archived: boolean) => void;
-  onSnoozeLocal: (messageId: string) => void;
+  onOpenSnoozePicker: (messageId: string, anchorRect?: DOMRect) => void;
   onRequestDelete: (msgs: MessageSummary[]) => void;
   onRequestMove: (msgs: MessageSummary[]) => void;
   onBatchSetRead: (ids: string[], isRead: boolean) => void;
@@ -145,7 +146,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   onToggleStar,
   onToggleRead,
   onArchiveLocal,
-  onSnoozeLocal,
+  onOpenSnoozePicker,
   onRequestDelete,
   onRequestMove,
   onBatchSetRead,
@@ -497,6 +498,17 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             <p className="line-clamp-1 text-[11.5px] text-zinc-500">
               {msg.ai?.oneLineAsk || msg.bodyPreview || '（无预览文本，点击按需拉取正文）'}
             </p>
+            {activeView === 'snoozed' && msg.localSnoozedUntil && (
+              <span
+                title={`稍后至 ${formatSnoozeLabel(msg.localSnoozedUntil, new Date())}，到期自动移回收件箱`}
+                className="inline-flex h-4 shrink-0 items-center gap-1 rounded-full bg-amber-500/12 px-1.5 text-[10px] font-medium text-amber-700"
+              >
+                <Clock className="h-2.5 w-2.5 shrink-0" />
+                <span className="max-w-[104px] truncate">
+                  {formatSnoozeLabel(msg.localSnoozedUntil, new Date())}
+                </span>
+              </span>
+            )}
             <span
               title={msg.bodyCached ? '正文已缓存到本地，离线可读' : '打开时按需拉取正文（节省本地空间）'}
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
@@ -675,7 +687,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         label: '稍后处理',
         icon: <Clock className="h-3.5 w-3.5" />,
         shortcut: 'L',
-        onSelect: () => onSnoozeLocal(primary.id),
+        onSelect: () =>
+          onOpenSnoozePicker(
+            primary.id,
+            contextMenu ? new DOMRect(contextMenu.x, contextMenu.y, 0, 0) : undefined
+          ),
       },
       {
         id: 'archive',

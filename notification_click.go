@@ -9,20 +9,26 @@ import (
 
 const notificationIDPrefix = "mail-new-"
 
-// NotificationClick 点击「新邮件」系统通知时，将目标邮件 ID 推送给主窗口前端。
+// notificationIDPrefixes 列出所有可点击直达原邮件的系统通知前缀（新邮件 / 稍后到期）。
+var notificationIDPrefixes = []string{"mail-new-", snoozeNotificationPrefix}
+
+// NotificationClick 点击「新邮件」或稍后到期系统通知时，将目标邮件 ID 推送给主窗口前端。
 var NotificationClick = mygo.NewEvent[string]("mail:notification-click")
 
-// parseNotificationClickMessageID 从通知 ID 中解析目标邮件 ID；非新邮件通知返回 false。
+// parseNotificationClickMessageID 从通知 ID 中解析目标邮件 ID；非可点击通知返回 false。
 func parseNotificationClickMessageID(id string) (string, bool) {
 	trimmed := strings.TrimSpace(id)
-	if !strings.HasPrefix(trimmed, notificationIDPrefix) {
-		return "", false
+	for _, prefix := range notificationIDPrefixes {
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		messageID := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+		if messageID == "" {
+			return "", false
+		}
+		return messageID, true
 	}
-	messageID := strings.TrimSpace(strings.TrimPrefix(trimmed, notificationIDPrefix))
-	if messageID == "" {
-		return "", false
-	}
-	return messageID, true
+	return "", false
 }
 
 // notificationClickBridge 协调通知点击与前端就绪状态：

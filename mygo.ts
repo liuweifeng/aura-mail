@@ -648,6 +648,8 @@ export interface MessageDetail {
   ai?: MessageAIMeta;
   localArchived: boolean;
   localSnoozedUntil?: string;
+  /** LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。 */
+  localSnoozedSetAt?: number;
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
@@ -715,6 +717,8 @@ export interface MessageSummary {
   ai?: MessageAIMeta;
   localArchived: boolean;
   localSnoozedUntil?: string;
+  /** LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。 */
+  localSnoozedSetAt?: number;
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
@@ -875,6 +879,23 @@ export interface SendMailInput {
   attachmentPaths?: string[];
   inlineAttachments?: InlineAttachmentInput[];
   draftId?: string;
+}
+
+/** SendSettings 控制发信前防呆与延迟发送缓冲偏好，持久化在 app_meta 的 send_settings 键。 */
+export interface SendSettings {
+  /** 0 关闭；允许 5 / 8（默认）/ 10 */
+  undoSendSeconds: number;
+  /** 正文提到附件但未附附件时提示 */
+  warnMissingAttachment: boolean;
+  /** 收件人含外部域名时提示 */
+  warnExternalRecipients: boolean;
+}
+
+/** SnoozeWokenPayload 描述一次稍后邮件唤醒（到期或对方提前回复），供主窗口展示轻提示与静默刷新。 */
+export interface SnoozeWokenPayload {
+  /** due | reply */
+  reason: string;
+  messages: MessageSummary[];
 }
 
 /**
@@ -1109,6 +1130,8 @@ export const MailService = {
   getOofSettings: bind<[string], OofSettings>("MailService.GetOofSettings", (accountID: string) => [accountID]),
   /** GetPushStatus 返回全部账号当前的实时推送 / 轮询状态。 */
   getPushStatus: bind<[], Record<string, PushStatus>>("MailService.GetPushStatus", () => []),
+  /** GetSendSettings 返回发信前防呆与延迟发送缓冲偏好。 */
+  getSendSettings: bind<[], SendSettings>("MailService.GetSendSettings", () => []),
   /** GetSyncSettings 返回当前的后台自动轮询与新邮件系统通知配置。 */
   getSyncSettings: bind<[], SyncSettings>("MailService.GetSyncSettings", () => []),
   /** GetTodayBriefing 基于本地 SQLite 与 System 1 分流结果毫秒级组装「今日聚焦」简报。 */
@@ -1263,6 +1286,8 @@ export const MailService = {
   updateMenuBarSettings: bind<[MenuBarSettings], MenuBarSettings>("MailService.UpdateMenuBarSettings", (settings: MenuBarSettings) => [settings]),
   /** UpdateMessageCategories 更新单封邮件的颜色分类标签，并在未锁定只读保护时同步回写至 Exchange 服务器。 */
   updateMessageCategories: bind<[string, string[]], string[]>("MailService.UpdateMessageCategories", (messageID: string, categories: string[]) => [messageID, categories]),
+  /** UpdateSendSettings 更新发信前防呆与延迟发送缓冲偏好。 */
+  updateSendSettings: bind<[SendSettings], SendSettings>("MailService.UpdateSendSettings", (settings: SendSettings) => [settings]),
   /** UpdateSyncPolicy 调整账号的滑动同步时间窗与本地正文 LRU 缓存上限。 */
   updateSyncPolicy: bind<[UpdateSyncPolicyInput], Account>("MailService.UpdateSyncPolicy", (input: UpdateSyncPolicyInput) => [input]),
   /** UpdateSyncSettings 更新后台自动轮询间隔与新邮件通知开关。 */
@@ -1299,13 +1324,15 @@ export const events = {
   mailUpdated: event<string>("mail:updated"),
   /** ReadStateCommitted 在 SQLite 提交后发布已读状态，不等待网络写回。 */
   mailReadCommitted: event<ReadStateCommit[]>("mail:read-committed"),
+  /** SnoozeWoken 在稍后邮件被唤醒回收时推送给主窗口前端。 */
+  mailSnoozeWoken: event<SnoozeWokenPayload>("mail:snooze-woken"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
   /** MenuBarUpdated 在菜单栏快照或概览变化时通知面板前端刷新。 */
   menubarUpdated: event<string>("menubar:updated"),
   /** MainWindowCommand 由菜单栏面板向主窗口派发唤醒与导航指令。 */
   appCommand: event<MainWindowCommandPayload>("app:command"),
-  /** NotificationClick 点击「新邮件」系统通知时，将目标邮件 ID 推送给主窗口前端。 */
+  /** NotificationClick 点击「新邮件」或稍后到期系统通知时，将目标邮件 ID 推送给主窗口前端。 */
   mailNotificationClick: event<string>("mail:notification-click"),
   /** UpdateProgress 在下载更新包时向前端广播已下载字节数与总量，供进度条展示。 */
   updateProgress: event<UpdateProgressEvent>("update:progress"),
