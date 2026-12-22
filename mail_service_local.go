@@ -274,24 +274,32 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		return SearchResult{}, err
 	}
 	q := strings.TrimSpace(req.Query)
+	parsed := parseStructuredSearchQuery(q)
 	if q == "" {
-		return SearchResult{Query: q, LocalMatches: []MessageSummary{}, RemoteMatches: []MessageSummary{}}, nil
+		return SearchResult{Query: q, Parsed: &parsed, LocalMatches: []MessageSummary{}, RemoteMatches: []MessageSummary{}}, nil
 	}
 	limit := req.Limit
 	if limit <= 0 || limit > 50 {
 		limit = 25
 	}
 
-	localMatches, err := store.SearchLocal(req.AccountID, q, limit)
+	localResult, err := store.SearchLocalStructured(req.AccountID, q, limit)
 	if err != nil {
 		return SearchResult{}, err
 	}
 	res := SearchResult{
 		Query:         q,
-		LocalMatches:  localMatches,
+		Parsed:        &localResult.Query,
+		LocalMatches:  localResult.Matches,
 		RemoteMatches: []MessageSummary{},
+		Warnings:      localResult.Warnings,
 	}
 	if !req.IncludeRemote {
+		return res, nil
+	}
+	// 纯结构化过滤条件（没有自由关键词）无法映射到远端协议检索，只返回本地结果。
+	remoteQuery := parsed.FreeText()
+	if remoteQuery == "" {
 		return res, nil
 	}
 
@@ -299,8 +307,8 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 	if err != nil {
 		return res, nil
 	}
-	localSeen := make(map[string]struct{}, len(localMatches))
-	for _, m := range localMatches {
+	localSeen := make(map[string]struct{}, len(localResult.Matches))
+	for _, m := range localResult.Matches {
 		localSeen[m.ID] = struct{}{}
 	}
 
@@ -334,26 +342,26 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		viaEAS := false
 		switch acc.Provider {
 		case ProviderExchangeGraph:
-			remoteList, rErr = s.graphClient.SearchMessages(ctx, acc.ID, inboxFolderID, acc.Endpoint, secret.AccessToken, q, limit)
+			remoteList, rErr = s.graphClient.SearchMessages(ctx, acc.ID, inboxFolderID, acc.Endpoint, secret.AccessToken, remoteQuery, limit)
 		case ProviderExchangeEWS:
 			viaEAS, rErr = s.runEWSDual(ctx, acc,
 				func(c context.Context) error {
 					var eErr error
-					remoteList, eErr = s.ewsClient.SearchMessages(c, acc.ID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, q, limit, ewsContactSearchFolders(folders, inboxFolderID))
+					remoteList, eErr = s.ewsClient.SearchMessages(c, acc.ID, acc.Endpoint, EWSAuthType(acc.AuthMode), secret.Username, secret.Password, remoteQuery, limit, ewsContactSearchFolders(folders, inboxFolderID))
 					return eErr
 				},
 				func(c context.Context) error {
 					easSecret := s.ensureEASSecretReady(acc, secret)
 					var eErr error
-					remoteList, eErr = s.getEASClient().SearchMessages(c, acc.ID, inboxFolderID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, q, limit, s.makeEASPolicyUpdater(acc.ID, easSecret))
+					remoteList, eErr = s.getEASClient().SearchMessages(c, acc.ID, inboxFolderID, easEndpointForAccount(acc), easSecret.Username, easSecret.Password, easSecret.DeviceID, easSecret.ProtocolVersion, easSecret.PolicyKey, remoteQuery, limit, s.makeEASPolicyUpdater(acc.ID, easSecret))
 					return eErr
 				},
 			)
 		case ProviderExchangeEAS:
 			viaEAS = true
-			remoteList, rErr = s.getEASClient().SearchMessages(ctx, acc.ID, inboxFolderID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, q, limit, s.makeEASPolicyUpdater(acc.ID, secret))
+			remoteList, rErr = s.getEASClient().SearchMessages(ctx, acc.ID, inboxFolderID, acc.Endpoint, secret.Username, secret.Password, secret.DeviceID, secret.ProtocolVersion, secret.PolicyKey, remoteQuery, limit, s.makeEASPolicyUpdater(acc.ID, secret))
 		case ProviderIMAP:
-			remoteList, rErr = s.searchIMAPRemote(ctx, acc, secret, folders, q, limit)
+			remoteList, rErr = s.searchIMAPRemote(ctx, acc, secret, folders, remoteQuery, limit)
 		}
 		res.RemoteSearched = true
 		if rErr != nil {
@@ -457,6 +465,12 @@ func (s *MailService) SearchMessages(ctx context.Context, req SearchRequest) (Se
 		res.RemoteError = strings.Join(remoteErrs, "；")
 	}
 	return res, nil
+}
+
+// ParseSearchQuery 解析结构化搜索语法并返回规整后的查询与温和降级警示；
+// 纯本地纯函数，零网络、零 Token，供前端展示语法提示与快捷芯片。
+func (s *MailService) ParseSearchQuery(raw string) StructuredQuery {
+	return parseStructuredSearchQuery(raw)
 }
 
 // applyStoredSearchIdentities 用入库函数实际写下的 id 替换推导 id。
@@ -763,11 +777,11 @@ func (s *MailService) SetLocalSnoozed(messageID string, until string) error {
 	if err != nil {
 		return err
 	}
-	if err := store.SetLocalSnoozed(messageID, until); err != nil {
+	if err := store.SetLocalSnoozedAt(messageID, until, s.snoozeNow().UnixMilli()); err != nil {
 		return err
 	}
 	s.notifyMenuBarSync()
-	_ = MailUpdated.Broadcast("local-triage")
+	s.emitMailUpdated("local-triage")
 	return nil
 }
 

@@ -626,6 +626,8 @@ export interface MessageDetail {
   ai?: MessageAIMeta;
   localArchived: boolean;
   localSnoozedUntil?: string;
+  /** LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。 */
+  localSnoozedSetAt?: number;
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
@@ -693,6 +695,8 @@ export interface MessageSummary {
   ai?: MessageAIMeta;
   localArchived: boolean;
   localSnoozedUntil?: string;
+  /** LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。 */
+  localSnoozedSetAt?: number;
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
@@ -810,10 +814,12 @@ export interface SearchRequest {
 /** SearchResult 返回本地毫秒级命中与服务端历史检索结果。 */
 export interface SearchResult {
   query: string;
+  parsed?: StructuredQuery;
   localMatches: MessageSummary[];
   remoteMatches: MessageSummary[];
   remoteSearched: boolean;
   remoteError?: string;
+  warnings?: string[];
 }
 
 /** SendMailInput 用于发送新邮件（显式人工触发）。 */
@@ -840,6 +846,37 @@ export interface SendSettings {
   warnMissingAttachment: boolean;
   /** 收件人含外部域名时提示 */
   warnExternalRecipients: boolean;
+}
+
+/** SnoozeWokenPayload 描述一次稍后邮件唤醒（到期或对方提前回复），供主窗口展示轻提示与静默刷新。 */
+export interface SnoozeWokenPayload {
+  /** due | reply */
+  reason: string;
+  messages: MessageSummary[];
+}
+
+/**
+ * StructuredQuery 是单源结构化搜索语法的解析结果：前端只负责提示与快捷芯片，
+ * 真正的语义与 SQL 映射统一由 Go 后端生成，避免前后端规则漂移。
+ */
+export interface StructuredQuery {
+  raw: string;
+  keywords?: string[];
+  phrases?: string[];
+  excluded?: string[];
+  from?: string[];
+  to?: string[];
+  subject?: string[];
+  hasAttachment?: boolean;
+  isUnread?: boolean;
+  isStarred?: boolean;
+  isArchived?: boolean;
+  isSnoozed?: boolean;
+  isVip?: boolean;
+  folders?: string[];
+  after?: number;
+  before?: number;
+  warnings?: string[];
 }
 
 /** SyncProgressEvent 用于通过 MyGo Event 向前端推送同步进度。 */
@@ -1095,6 +1132,11 @@ export const MailService = {
   openMainWindowFromMenuBar: bind<[string, string], void>("MailService.OpenMainWindowFromMenuBar", (action: string, messageID: string) => [action, messageID]),
   /** OpenServerDraft 将服务器「草稿箱」中的一封远端草稿拉取正文并转换为可编辑的 LocalDraft，支持在撰写窗口直接续写并原地回写服务器。 */
   openServerDraft: bind<[string], LocalDraft>("MailService.OpenServerDraft", (messageID: string) => [messageID]),
+  /**
+   * ParseSearchQuery 解析结构化搜索语法并返回规整后的查询与温和降级警示；
+   * 纯本地纯函数，零网络、零 Token，供前端展示语法提示与快捷芯片。
+   */
+  parseSearchQuery: bind<[string], StructuredQuery>("MailService.ParseSearchQuery", (raw: string) => [raw]),
   /** PickAttachments 打开 macOS 原生文件选择面板选取待发送邮件的本地附件。 */
   pickAttachments: bind<[], OutgoingAttachment[]>("MailService.PickAttachments", () => []),
   /** PrintMailHTML 打开独立邮件打印预览窗并调用 macOS 原生打印面板（WKWebView 不响应前端 window.print()）。 */
@@ -1229,13 +1271,15 @@ export const events = {
   mailUpdated: event<string>("mail:updated"),
   /** ReadStateCommitted 在 SQLite 提交后发布已读状态，不等待网络写回。 */
   mailReadCommitted: event<ReadStateCommit[]>("mail:read-committed"),
+  /** SnoozeWoken 在稍后邮件被唤醒回收时推送给主窗口前端。 */
+  mailSnoozeWoken: event<SnoozeWokenPayload>("mail:snooze-woken"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
   /** MenuBarUpdated 在菜单栏快照或概览变化时通知面板前端刷新。 */
   menubarUpdated: event<string>("menubar:updated"),
   /** MainWindowCommand 由菜单栏面板向主窗口派发唤醒与导航指令。 */
   appCommand: event<MainWindowCommandPayload>("app:command"),
-  /** NotificationClick 点击「新邮件」系统通知时，将目标邮件 ID 推送给主窗口前端。 */
+  /** NotificationClick 点击「新邮件」或稍后到期系统通知时，将目标邮件 ID 推送给主窗口前端。 */
   mailNotificationClick: event<string>("mail:notification-click"),
   /** UpdateProgress 在下载更新包时向前端广播已下载字节数与总量，供进度条展示。 */
   updateProgress: event<UpdateProgressEvent>("update:progress"),

@@ -99,8 +99,10 @@ type MessageSummary struct {
 	AI                *MessageAIMeta `json:"ai,omitempty"`         // 双层 AI 决策分类与摘要元数据
 	LocalArchived     bool           `json:"localArchived"`
 	LocalSnoozedUntil string         `json:"localSnoozedUntil,omitempty"`
-	BodyCached        bool           `json:"bodyCached"`
-	Source            string         `json:"source,omitempty"` // local | remote-search
+	// LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。
+	LocalSnoozedSetAt int64  `json:"localSnoozedSetAt,omitempty"`
+	BodyCached        bool   `json:"bodyCached"`
+	Source            string `json:"source,omitempty"` // local | remote-search
 	// HasEASIdentity 表示该本地行当前带有外网 EAS 身份（eas_remote_id 非空），仅内部同步逻辑使用，不暴露给前端。
 	HasEASIdentity bool `json:"-"`
 	// searchDistinguishedFolder 只在服务端标记 EWS 检索命中来自哪个 DistinguishedFolderId。
@@ -311,10 +313,19 @@ type SearchRequest struct {
 // SearchResult 返回本地毫秒级命中与服务端历史检索结果。
 type SearchResult struct {
 	Query          string           `json:"query"`
+	Parsed         *StructuredQuery `json:"parsed,omitempty"`
 	LocalMatches   []MessageSummary `json:"localMatches"`
 	RemoteMatches  []MessageSummary `json:"remoteMatches"`
 	RemoteSearched bool             `json:"remoteSearched"`
 	RemoteError    string           `json:"remoteError,omitempty"`
+	Warnings       []string         `json:"warnings,omitempty"`
+}
+
+// LocalSearchResult 是本地结构化搜索的完整结果，包含解析后的查询与温和降级警示。
+type LocalSearchResult struct {
+	Query    StructuredQuery  `json:"query"`
+	Matches  []MessageSummary `json:"matches"`
+	Warnings []string         `json:"warnings,omitempty"`
 }
 
 // CacheStats 汇总本地四层按需缓存的磁盘与条目占用。
