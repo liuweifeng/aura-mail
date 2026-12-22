@@ -648,6 +648,9 @@ export interface MessageListQuery {
   folderId?: string;
   /** inbox | unread | starred | snoozed | archived | folder */
   view: string;
+  unreadOnly?: boolean;
+  hasAttachmentsOnly?: boolean;
+  starredOnly?: boolean;
   limit?: number;
   offset?: number;
 }

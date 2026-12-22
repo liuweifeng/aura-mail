@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   Archive,
   Calendar,
@@ -15,6 +15,7 @@ import {
   Mail,
   MailCheck,
   MailOpen,
+  MessagesSquare,
   Paperclip,
   Plus,
   Printer,
@@ -40,6 +41,18 @@ import {
 } from '../services/mailClient';
 import { useContactProfiles } from '../services/contactProfiles';
 import { searchBodyState, draftsForAccount, localDraftSelectionId } from '../services/listSelection';
+import {
+  applyQuickFilters,
+  findThreadGroupForMessage,
+  flattenVisibleThreadRows,
+  groupMessagesByThread,
+  hasActiveListFilters,
+  hasClearableListFilters,
+  isListFilterLocked,
+  ListFilterKey,
+  ListFilters,
+  ThreadGroup,
+} from '../services/threadGrouping';
 import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
 import { SidebarView } from './MailSidebar';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
@@ -57,6 +70,13 @@ interface MailListPaneProps {
   categoryColorMap?: Record<string, string>;
   selectedMessageId: string | null;
   checkedMessageIds: string[];
+  listFilters: ListFilters;
+  onToggleListFilter: (key: ListFilterKey) => void;
+  onClearListFilters: () => void;
+  threadGrouping: boolean;
+  onToggleThreadGrouping: () => void;
+  expandedThreadKeys: string[];
+  onToggleThreadExpanded: (threadKey: string) => void;
   searchQuery: string;
   searchResult: SearchResult | null;
   searchError?: string | null;
@@ -115,6 +135,13 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   categoryColorMap,
   selectedMessageId,
   checkedMessageIds,
+  listFilters,
+  onToggleListFilter,
+  onClearListFilters,
+  threadGrouping,
+  onToggleThreadGrouping,
+  expandedThreadKeys,
+  onToggleThreadExpanded,
   searchQuery,
   searchResult,
   searchError = null,
@@ -156,6 +183,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     y: number;
     targetMsgs: MessageSummary[];
     primary: MessageSummary;
+    group?: { key: string; members: MessageSummary[] };
   } | null>(null);
 
   useScrollSelectedMessage(selectedMessageId, scrollToken);
@@ -180,12 +208,34 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     error: searchError,
   });
   const isSearchMode = searchState === 'results' && matchedSearch !== null;
+  const searchLocalMatches =
+    isSearchMode && matchedSearch
+      ? applyQuickFilters(matchedSearch.localMatches, listFilters)
+      : [];
+  const searchRemoteMatches =
+    isSearchMode && matchedSearch
+      ? applyQuickFilters(matchedSearch.remoteMatches, listFilters)
+      : [];
   // 搜索进行中或失败时不能把隐藏的文件夹邮件当成当前列表，否则旧勾选会挂到这些邮件上
   const visibleMessages: MessageSummary[] = isSearchMode
-    ? [...matchedSearch.localMatches, ...matchedSearch.remoteMatches]
+    ? [...searchLocalMatches, ...searchRemoteMatches]
     : searchState === 'idle'
       ? messages
       : [];
+  const filterBarVisible =
+    isSearchMode || (activeView !== 'drafts' && activeView !== 'today');
+  const groupingActive =
+    threadGrouping && !isSearchMode && activeView !== 'drafts' && activeView !== 'today';
+  const expandedSet = useMemo(() => new Set(expandedThreadKeys), [expandedThreadKeys]);
+  const threadGroups = useMemo(
+    () => (groupingActive ? groupMessagesByThread(visibleMessages) : []),
+    [groupingActive, visibleMessages]
+  );
+  const visibleRowMessages: MessageSummary[] = useMemo(() => {
+    if (!groupingActive) return visibleMessages;
+    return flattenVisibleThreadRows(threadGroups, expandedSet).map((row) => row.message);
+  }, [expandedSet, groupingActive, threadGroups, visibleMessages]);
+  const clearableFilters = hasClearableListFilters(listFilters, activeView);
   const scopedDrafts = draftsForAccount(activeAccountId, drafts, serverDrafts);
 
   const profileAccountId =
@@ -215,11 +265,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     // Shift 区间连选
     if (e.shiftKey && lastAnchorId) {
       e.preventDefault();
-      const start = visibleMessages.findIndex((m) => m.id === lastAnchorId);
-      const end = visibleMessages.findIndex((m) => m.id === msg.id);
+      const start = visibleRowMessages.findIndex((m) => m.id === lastAnchorId);
+      const end = visibleRowMessages.findIndex((m) => m.id === msg.id);
       if (start !== -1 && end !== -1) {
         const [lo, hi] = start < end ? [start, end] : [end, start];
-        const rangeIds = visibleMessages.slice(lo, hi + 1).map((m) => m.id);
+        const rangeIds = visibleRowMessages.slice(lo, hi + 1).map((m) => m.id);
         onCheckedChange(Array.from(new Set([...checkedMessageIds, ...rangeIds])));
         return;
       }
@@ -231,11 +281,24 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     onSelectMessage(msg);
   };
 
-  const handleToggleCheckbox = (e: React.MouseEvent, msg: MessageSummary) => {
+  const handleToggleCheckbox = (
+    e: React.MouseEvent,
+    msg: MessageSummary,
+    groupIds?: string[]
+  ) => {
     e.stopPropagation();
     const next = new Set(checkedMessageIds);
-    if (next.has(msg.id)) next.delete(msg.id);
-    else next.add(msg.id);
+    if (groupIds && groupIds.length > 1) {
+      const allChecked = groupIds.every((id) => next.has(id));
+      for (const id of groupIds) {
+        if (allChecked) next.delete(id);
+        else next.add(id);
+      }
+    } else if (next.has(msg.id)) {
+      next.delete(msg.id);
+    } else {
+      next.add(msg.id);
+    }
     onCheckedChange(Array.from(next));
     setLastAnchorId(msg.id);
   };
@@ -255,9 +318,29 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     e.dataTransfer.effectAllowed = 'move';
   };
 
-  const renderMessageRow = (msg: MessageSummary) => {
-    const selected = selectedMessageId === msg.id;
-    const isChecked = checkedSet.has(msg.id);
+  const renderMessageRow = (
+    msg: MessageSummary,
+    options?: {
+      group?: ThreadGroup<MessageSummary>;
+      isRepresentative?: boolean;
+      collapsed?: boolean;
+    }
+  ) => {
+    const group = options?.group;
+    const isRepresentative = options?.isRepresentative ?? false;
+    const collapsed = options?.collapsed ?? false;
+    const summaryUnread = group && isRepresentative ? group.hasUnread : !msg.isRead;
+    const summaryStarred = group && isRepresentative ? group.hasStarred : msg.localStarred;
+    const summaryAttachments =
+      group && isRepresentative ? group.hasAttachments : msg.hasAttachments;
+    const selected =
+      selectedMessageId === msg.id ||
+      (collapsed && Boolean(group?.messageIds.includes(selectedMessageId ?? '')));
+    const collapsedGroupIds =
+      collapsed && group && group.memberCount > 1 ? group.messageIds : undefined;
+    const isChecked = collapsedGroupIds
+      ? collapsedGroupIds.every((id) => checkedSet.has(id))
+      : checkedSet.has(msg.id);
     const acc = getAccount(msg.accountId);
 
     // 「已发送邮件 / 草稿」优先展示收件人，其余视图展示发件人
@@ -297,12 +380,19 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           e.stopPropagation();
           const targets =
             checkedSet.has(msg.id) && checkedMsgs.length > 1 ? checkedMsgs : [msg];
+          const threadGroup = groupingActive
+            ? findThreadGroupForMessage(threadGroups, msg.id)
+            : null;
           closeAllFloatingLayers();
           setContextMenu({
             x: e.clientX,
             y: e.clientY,
             targetMsgs: targets,
             primary: msg,
+            group:
+              threadGroup && threadGroup.memberCount > 1 && targets.length === 1
+                ? { key: threadGroup.key, members: threadGroup.members }
+                : undefined,
           });
         }}
         className={`group relative flex cursor-pointer items-start gap-2.5 rounded-2xl border px-3 py-2.5 transition-[background-color,border-color,box-shadow] ${
@@ -315,7 +405,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       >
         {/* 头像 / 多选勾选框叠加切换（仅悬停头像本身或已进入多选态时切换，避免滑过邮件行时头像消失） */}
         <div
-          onClick={(e) => handleToggleCheckbox(e, msg)}
+          onClick={(e) => handleToggleCheckbox(e, msg, collapsedGroupIds)}
           title="点击头像勾选多选（也支持按住 ⌘ / Shift 整行多选）"
           className="group/avatar relative mt-0.5 h-8 w-8 shrink-0"
         >
@@ -347,7 +437,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           >
             <Check className="h-3.5 w-3.5" />
           </div>
-          {!msg.isRead && !isChecked && (
+          {summaryUnread && !isChecked && (
             <span
               title="未读邮件"
               className="pointer-events-none absolute -top-0.5 -right-0.5 h-2.5 w-2.5 rounded-full bg-blue-500 ring-2 ring-white"
@@ -361,7 +451,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             <div className="flex min-w-0 items-center gap-1.5">
               <span
                 className={`truncate text-[13px] ${
-                  msg.isRead ? 'font-medium text-zinc-600' : 'font-semibold text-zinc-950'
+                  summaryUnread ? 'font-semibold text-zinc-950' : 'font-medium text-zinc-600'
                 }`}
               >
                 {displayParty}
@@ -370,6 +460,33 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                 <span className="shrink-0 rounded bg-black/[0.045] px-1 py-0.2 text-[9.5px] font-normal text-zinc-500">
                   {acc.label}
                 </span>
+              )}
+              {group && isRepresentative && group.memberCount > 1 && (
+                <button
+                  type="button"
+                  aria-expanded={!collapsed}
+                  aria-label={
+                    collapsed
+                      ? `展开会话往来，共 ${group.memberCount} 封`
+                      : `收起会话往来，共 ${group.memberCount} 封`
+                  }
+                  title={
+                    collapsed
+                      ? `展开会话往来（共 ${group.memberCount} 封）`
+                      : `收起会话往来（共 ${group.memberCount} 封）`
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleThreadExpanded(group.key);
+                  }}
+                  className={`inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10px] font-semibold tabular-nums transition ${
+                    collapsed
+                      ? 'bg-black/[0.06] text-zinc-600 hover:bg-black/[0.1]'
+                      : 'bg-blue-500/10 text-blue-700 hover:bg-blue-500/15'
+                  }`}
+                >
+                  {group.memberCount}
+                </button>
               )}
               {msg.importance === 'high' && (
                 <span
@@ -408,10 +525,10 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                   <Forward className="h-3 w-3 shrink-0 text-zinc-400" />
                 </span>
               )}
-              {msg.localStarred && (
+              {summaryStarred && (
                 <Star className="h-3 w-3 shrink-0 fill-amber-400 text-amber-400" />
               )}
-              {!msg.localStarred && msg.flagStatus === 'complete' && (
+              {!summaryStarred && msg.flagStatus === 'complete' && (
                 <span title="旗标已完成">
                   <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
                 </span>
@@ -420,7 +537,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
 
             <div className="relative flex h-5 shrink-0 items-center justify-end">
               <span className="flex items-center gap-1 text-[11px] tabular-nums text-zinc-400 transition-opacity group-hover:opacity-0">
-                {msg.hasAttachments && <Paperclip className="h-3 w-3 text-zinc-400" />}
+                {summaryAttachments && <Paperclip className="h-3 w-3 text-zinc-400" />}
                 {formatMailTime(msg.receivedAt)}
               </span>
 
@@ -470,7 +587,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
 
           <div
             className={`mt-0.5 truncate text-[12.5px] ${
-              msg.isRead ? 'text-zinc-700' : 'font-medium text-zinc-900'
+              summaryUnread ? 'font-medium text-zinc-900' : 'text-zinc-700'
             }`}
           >
             {msg.subject}
@@ -669,6 +786,31 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         disabled: !accountWritable,
         onSelect: () => onRequestMove(targetMsgs),
       },
+      ...(contextMenu.group
+        ? (() => {
+            const members = contextMenu.group.members;
+            const memberIds = members.map((m) => m.id);
+            const groupWritable = members.every((m) => accountCanServerWrite(m.accountId));
+            const items: ContextMenuItem[] = [
+              { id: 'thread-sep', separator: true },
+              {
+                id: 'thread-set-read',
+                label: `将该会话全部标为已读（共 ${members.length} 封）`,
+                icon: <MailCheck className="h-3.5 w-3.5" />,
+                disabled: !groupWritable,
+                onSelect: () => onBatchSetRead(memberIds, true),
+              },
+              {
+                id: 'thread-archive',
+                label: `本地归档整组（共 ${members.length} 封）`,
+                icon: <Archive className="h-3.5 w-3.5" />,
+                disabled: !onBatchArchiveLocal,
+                onSelect: () => onBatchArchiveLocal?.(memberIds, true),
+              },
+            ];
+            return items;
+          })()
+        : []),
       { id: 'sep-3', separator: true },
       {
         id: 'copy-sender',
@@ -746,6 +888,73 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           )}
         </div>
       </div>
+
+      {/* 快捷筛选芯片与可选会话聚合开关：固定高度 h-9，避免切换时布局抖动 */}
+      {filterBarVisible && (
+        <div
+          role="group"
+          aria-label="快捷筛选"
+          className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-black/[0.04] px-3.5"
+        >
+          <div className="flex min-w-0 items-center gap-1.5">
+            {(
+              [
+                { key: 'unread', label: '未读' },
+                { key: 'hasAttachments', label: '有附件' },
+                { key: 'starred', label: '星标' },
+              ] as { key: ListFilterKey; label: string }[]
+            ).map(({ key, label }) => {
+              const active = listFilters[key];
+              const locked = isListFilterLocked(key, activeView);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={active}
+                  disabled={locked}
+                  title={locked ? `当前视图已按${label}筛选` : `按${label}筛选（可组合）`}
+                  onClick={() => {
+                    if (!locked) onToggleListFilter(key);
+                  }}
+                  className={`inline-flex h-6 items-center rounded-full border px-2.5 text-[11px] font-medium transition ${
+                    active
+                      ? 'border-blue-500/30 bg-blue-500/10 text-blue-700'
+                      : 'border-black/[0.07] bg-white/70 text-zinc-600 hover:border-black/[0.12] hover:bg-white hover:text-zinc-900'
+                  } ${locked ? 'cursor-default' : ''}`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+            {clearableFilters && (
+              <button
+                type="button"
+                onClick={onClearListFilters}
+                title="清除全部快捷筛选"
+                className="rounded-full px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-black/[0.05] hover:text-zinc-800"
+              >
+                清除
+              </button>
+            )}
+          </div>
+          {!isSearchMode && (
+            <button
+              type="button"
+              aria-pressed={threadGrouping}
+              aria-label={threadGrouping ? '切换为平铺列表' : '按会话聚合'}
+              title={threadGrouping ? '切换为平铺列表' : '按会话聚合（折叠 Re: 往来）'}
+              onClick={onToggleThreadGrouping}
+              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border transition ${
+                threadGrouping
+                  ? 'border-blue-500/30 bg-blue-500/10 text-blue-600'
+                  : 'border-transparent text-zinc-400 hover:bg-black/[0.05] hover:text-zinc-700'
+              }`}
+            >
+              <MessagesSquare className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 搜索激活态轻状态条（统一由左侧全局搜索框输入，此处仅展示双轨检索状态与快捷操作） */}
       {searchState !== 'idle' && (
@@ -1008,45 +1217,62 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             );
           })()
         ) : isSearchMode && matchedSearch ? (
-          <div className="space-y-4">
-            <div>
-              <div className="mb-1.5 px-1 text-[11px] font-medium text-zinc-400">
-                本地窗口命中 ({matchedSearch.localMatches.length})
-              </div>
-              {matchedSearch.localMatches.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-zinc-200 py-5 text-center text-[12px] text-zinc-400">
-                  本地近期窗口无匹配结果
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {matchedSearch.localMatches.map(renderMessageRow)}
-                </div>
+          hasActiveListFilters(listFilters) && visibleMessages.length === 0 ? (
+            <div className="mx-auto mt-12 max-w-[280px] text-center">
+              <p className="text-[13px] font-medium text-zinc-700">
+                当前筛选条件下没有匹配邮件
+              </p>
+              {clearableFilters && (
+                <button
+                  type="button"
+                  onClick={onClearListFilters}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-black/[0.07] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+                >
+                  清除筛选
+                </button>
               )}
             </div>
-
-            {matchedSearch.remoteSearched && (
+          ) : (
+            <div className="space-y-4">
               <div>
-                <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-medium text-zinc-400">
-                  <span>服务器历史邮件命中 ({matchedSearch.remoteMatches.length})</span>
-                  <span className="text-[10.5px] text-blue-600">点击即按需拉取正文</span>
+                <div className="mb-1.5 px-1 text-[11px] font-medium text-zinc-400">
+                  本地窗口命中 ({searchLocalMatches.length})
                 </div>
-                {matchedSearch.remoteError && (
-                  <div className="mb-2 rounded-xl bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
-                    {matchedSearch.remoteError}
-                  </div>
-                )}
-                {matchedSearch.remoteMatches.length === 0 ? (
+                {searchLocalMatches.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-zinc-200 py-5 text-center text-[12px] text-zinc-400">
-                    服务器未发现额外的历史匹配邮件
+                    本地近期窗口无匹配结果
                   </div>
                 ) : (
                   <div className="space-y-1.5">
-                    {matchedSearch.remoteMatches.map(renderMessageRow)}
+                    {searchLocalMatches.map((m) => renderMessageRow(m))}
                   </div>
                 )}
               </div>
-            )}
-          </div>
+
+              {matchedSearch.remoteSearched && (
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between px-1 text-[11px] font-medium text-zinc-400">
+                    <span>服务器历史邮件命中 ({searchRemoteMatches.length})</span>
+                    <span className="text-[10.5px] text-blue-600">点击即按需拉取正文</span>
+                  </div>
+                  {matchedSearch.remoteError && (
+                    <div className="mb-2 rounded-xl bg-rose-50 px-3 py-2 text-[11.5px] text-rose-700">
+                      {matchedSearch.remoteError}
+                    </div>
+                  )}
+                  {searchRemoteMatches.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-zinc-200 py-5 text-center text-[12px] text-zinc-400">
+                      服务器未发现额外的历史匹配邮件
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {searchRemoteMatches.map((m) => renderMessageRow(m))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )
         ) : messages.length === 0 ? (
           listLoading ? (
             <div className="mt-12 flex items-center justify-center gap-2 text-[12.5px] text-zinc-400">
@@ -1065,6 +1291,19 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
                 重试
               </button>
             </div>
+          ) : clearableFilters ? (
+            <div className="mx-auto mt-12 max-w-[280px] text-center">
+              <p className="text-[13px] font-medium text-zinc-700">
+                当前筛选条件下没有匹配邮件
+              </p>
+              <button
+                type="button"
+                onClick={onClearListFilters}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-xl border border-black/[0.07] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+              >
+                清除筛选
+              </button>
+            </div>
           ) : (
             <div className="mt-12 text-center text-[12.5px] text-zinc-400">
               当前视图暂无邮件
@@ -1072,7 +1311,32 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
           )
         ) : (
           <div className="space-y-1.5">
-            {messages.map(renderMessageRow)}
+            {groupingActive
+              ? threadGroups.map((group) => {
+                  const isExpanded = expandedSet.has(group.key);
+                  const collapsed = group.memberCount > 1 && !isExpanded;
+                  return (
+                    <div key={group.key} className="space-y-1.5">
+                      {renderMessageRow(group.latest, {
+                        group,
+                        isRepresentative: true,
+                        collapsed,
+                      })}
+                      {isExpanded && group.members.length > 1 && (
+                        <div className="ml-3 space-y-1.5 border-l-2 border-black/[0.06] pl-2">
+                          {group.members.slice(1).map((member) =>
+                            renderMessageRow(member, {
+                              group,
+                              isRepresentative: false,
+                              collapsed: false,
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              : messages.map((m) => renderMessageRow(m))}
 
             {(activeView === 'folder' || activeView === 'inbox') && accounts.length > 0 && (
               <div className="pt-2 pb-4 text-center">

@@ -78,6 +78,21 @@ import {
   createReadCommitTracker,
   shouldMarkReadOnOpen,
 } from './services/progressiveDisclosure';
+import {
+  applyQuickFilters,
+  effectiveListFilters,
+  EMPTY_LIST_FILTERS,
+  flattenVisibleThreadRows,
+  groupMessagesByThread,
+  ListFilterKey,
+  ListFilters,
+  toggleListFilter,
+  visibleRowIndexForMessage,
+} from './services/threadGrouping';
+import {
+  loadThreadGroupingPreference,
+  saveThreadGroupingPreference,
+} from './services/workspaceStore';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -92,14 +107,20 @@ function orderedRowIds(input: {
   metadataReady: boolean;
   localDrafts: readonly LocalDraft[];
   serverDrafts: readonly MessageSummary[];
+  listFilters: ListFilters;
+  threadGrouping: boolean;
+  expandedThreadKeys: readonly string[];
 }): string[] {
   if (input.searchActive) {
     const result = input.searchResult;
     const ready = Boolean(result && result.query.trim() === input.query.trim());
-    const searchIds =
-      ready && result
-        ? [...result.localMatches, ...result.remoteMatches].map((message) => message.id)
-        : [];
+    if (!ready || !result) {
+      return screenRowIds({ searchActive: true, view: input.view, searchIds: [] });
+    }
+    const searchIds = [
+      ...applyQuickFilters(result.localMatches, input.listFilters),
+      ...applyQuickFilters(result.remoteMatches, input.listFilters),
+    ].map((message) => message.id);
     return screenRowIds({ searchActive: true, view: input.view, searchIds });
   }
   if (input.view === 'drafts') {
@@ -125,6 +146,12 @@ function orderedRowIds(input: {
         group.messages.map((message) => message.id)
       ),
     });
+  }
+  if (input.threadGrouping) {
+    const groups = groupMessagesByThread(input.messages);
+    return flattenVisibleThreadRows(groups, input.expandedThreadKeys).map(
+      (row) => row.message.id
+    );
   }
   return screenRowIds({
     searchActive: false,
@@ -161,6 +188,14 @@ export function App() {
   const [activeView, setActiveView] = useState<SidebarView>('inbox');
   const [activeAccountId, setActiveAccountId] = useState<string>('all');
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
+  // 快捷筛选芯片仅本次运行有效（避免重开后「邮件看似消失」）；会话聚合偏好跨重启持久化。
+  const [listFilters, setListFilters] = useState<ListFilters>(EMPTY_LIST_FILTERS);
+  const [threadGrouping, setThreadGrouping] = useState(false);
+  const [expandedThreadKeys, setExpandedThreadKeys] = useState<string[]>([]);
+  const activeListFilters = useMemo(
+    () => effectiveListFilters(listFilters, activeView),
+    [listFilters, activeView]
+  );
 
   // 始终记录当前最新视图参数与请求序号，防止异步同步回调因过期闭包或乱序返回覆盖列表与正文
   const activeQueryRef = useRef<{
@@ -178,6 +213,13 @@ export function App() {
     view: activeView,
   };
   const listReqIdRef = useRef(0);
+  const listFiltersRef = useRef<ListFilters>(listFilters);
+  const threadGroupingRef = useRef(threadGrouping);
+  const expandedThreadKeysRef = useRef<string[]>(expandedThreadKeys);
+  const threadGroupingTouchedRef = useRef(false);
+  listFiltersRef.current = listFilters;
+  threadGroupingRef.current = threadGrouping;
+  expandedThreadKeysRef.current = expandedThreadKeys;
   const detailReqIdRef = useRef(0);
   const todayReqIdRef = useRef(0);
   const detailPatchVersionRef = useRef(0);
@@ -419,6 +461,47 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  // 会话聚合偏好按 workspaceStore 持久化；首次读取失败或旧快照一律回落为平铺列表。
+  useEffect(() => {
+    let cancelled = false;
+    void loadThreadGroupingPreference()
+      .then((enabled) => {
+        if (cancelled || threadGroupingTouchedRef.current) return;
+        setThreadGrouping(enabled);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!threadGroupingTouchedRef.current) return;
+    void saveThreadGroupingPreference(threadGrouping).catch(() => {});
+    if (!threadGrouping) setExpandedThreadKeys([]);
+  }, [threadGrouping]);
+
+  const handleToggleThreadGrouping = useCallback(() => {
+    threadGroupingTouchedRef.current = true;
+    setThreadGrouping((prev) => !prev);
+  }, []);
+
+  const handleToggleListFilter = useCallback((key: ListFilterKey) => {
+    setListFilters((prev) => toggleListFilter(prev, key));
+    setCheckedMessageIds([]);
+  }, []);
+
+  const handleClearListFilters = useCallback(() => {
+    setListFilters(EMPTY_LIST_FILTERS);
+    setCheckedMessageIds([]);
+  }, []);
+
+  const handleToggleThreadExpanded = useCallback((threadKey: string) => {
+    setExpandedThreadKeys((prev) =>
+      prev.includes(threadKey) ? prev.filter((key) => key !== threadKey) : [...prev, threadKey]
+    );
+  }, []);
+
   // 应用内自动更新：启动后静默检查（可关闭），设置页与原生菜单共用同一状态
   const updater = useUpdater({
     onUpdateFound: (next) => {
@@ -636,10 +719,14 @@ export function App() {
       const snapshotToken = ++snapshotTokenSeqRef.current;
       activeSnapshotVersionsRef.current.set(snapshotToken, patchVersionAtStart);
       try {
+        const filters = effectiveListFilters(listFiltersRef.current, target.view);
         const list = await mailClient.listMessages({
           accountId: target.accountId,
           folderId: target.view === 'folder' ? target.folderId ?? undefined : undefined,
           view: target.view,
+          unreadOnly: filters.unread,
+          hasAttachmentsOnly: filters.hasAttachments,
+          starredOnly: filters.starred,
           limit: 300,
         });
         if (reqId === listReqIdRef.current && stillThisList()) {
@@ -683,7 +770,15 @@ export function App() {
       folderId: activeFolderId,
       view: activeView,
     });
-  }, [activeAccountId, activeFolderId, activeView, refreshMessages]);
+  }, [
+    activeAccountId,
+    activeFolderId,
+    activeView,
+    activeListFilters.unread,
+    activeListFilters.hasAttachments,
+    activeListFilters.starred,
+    refreshMessages,
+  ]);
 
   // 监听 Go 后端推送的同步进度与后台新邮件通知
   useEffect(() => {
@@ -705,7 +800,15 @@ export function App() {
         applyReadStateLocally(commit.messageId, commit.isRead, commit.version);
       }
       void refreshFoldersOnly();
-      if (activeQueryRef.current.view === 'unread') void refreshMessages();
+      const viewNow = activeQueryRef.current.view;
+      if (
+        viewNow === 'unread' ||
+        (viewNow !== 'today' &&
+          viewNow !== 'drafts' &&
+          effectiveListFilters(listFiltersRef.current, viewNow).unread)
+      ) {
+        void refreshMessages();
+      }
     });
     const offAIUnavailable = mailClient.onAIUnavailable((st) => {
       setAiUnavailable(st?.unavailable ? st : null);
@@ -776,6 +879,9 @@ export function App() {
         metadataReady: metadataReadyRef.current,
         localDrafts: draftsRef.current,
         serverDrafts: serverDraftsRef.current,
+        listFilters: effectiveListFilters(listFiltersRef.current, scope.view),
+        threadGrouping: threadGroupingRef.current,
+        expandedThreadKeys: expandedThreadKeysRef.current,
       });
       const anchorOnScreen = Boolean(anchorId && orderedIds.includes(anchorId));
       const anchorLeaves = Boolean(anchorId && removed.has(anchorId) && anchorOnScreen);
@@ -1000,7 +1106,10 @@ export function App() {
     let orderedIds: string[] = [];
     if (searchActive) {
       if (searchResult && searchResult.query.trim() === query) {
-        visibleMessages = [...searchResult.localMatches, ...searchResult.remoteMatches];
+        visibleMessages = [
+          ...applyQuickFilters(searchResult.localMatches, activeListFilters),
+          ...applyQuickFilters(searchResult.remoteMatches, activeListFilters),
+        ];
         orderedIds = screenRowIds({
           searchActive: true,
           view: activeView,
@@ -1042,12 +1151,21 @@ export function App() {
       }
     } else if (listLoadedKey === listKey) {
       visibleMessages = messages;
-      orderedIds = screenRowIds({
-        searchActive: false,
-        view: activeView,
-        messageIds: messages.map((message) => message.id),
-      });
-      visibleIds = new Set(orderedIds);
+      if (threadGrouping) {
+        const groups = groupMessagesByThread(messages);
+        orderedIds = flattenVisibleThreadRows(groups, expandedThreadKeys).map(
+          (row) => row.message.id
+        );
+        // 折叠组内成员仍属于当前列表，选中记忆不因折叠被误判为“邮件已消失”。
+        visibleIds = new Set(messages.map((message) => message.id));
+      } else {
+        orderedIds = screenRowIds({
+          searchActive: false,
+          view: activeView,
+          messageIds: messages.map((message) => message.id),
+        });
+        visibleIds = new Set(orderedIds);
+      }
     }
 
     const previousOrderedIds =
@@ -1123,10 +1241,12 @@ export function App() {
   }, [
     activeAccountId,
     activeFolderId,
+    activeListFilters,
     activeView,
     clearVisibleSelection,
     committedSearchQuery,
     drafts,
+    expandedThreadKeys,
     listLoadedKey,
     messages,
     metadataReady,
@@ -1134,6 +1254,7 @@ export function App() {
     selectLocalDraft,
     serverDrafts,
     showToast,
+    threadGrouping,
     todayBriefing,
   ]);
 
@@ -1379,6 +1500,9 @@ export function App() {
         activeQueryRef.current = nextScope;
         searchActiveRef.current = false;
         searchPinnedRef.current = null;
+        // 通知点击要确保目标邮件可见：清掉会把它筛掉的快捷筛选芯片，聚合折叠仍按可见行处理。
+        listFiltersRef.current = EMPTY_LIST_FILTERS;
+        setListFilters(EMPTY_LIST_FILTERS);
         listMemoryRef.current.set(targetScopeKey, summary.id);
         pendingNotificationTargetRef.current = { id: summary.id, scopeKey: targetScopeKey };
         clearSearch();
@@ -1551,8 +1675,11 @@ export function App() {
         applyLocalStar(messageId, next);
         showToast(err instanceof Error ? err.message : '已更新本地星标，但同步至服务器失败');
       }
+      if (effectiveListFilters(listFiltersRef.current, activeQueryRef.current.view).starred) {
+        await refreshMessages();
+      }
     },
-    [applyLocalStar, showToast]
+    [applyLocalStar, refreshMessages, showToast]
   );
 
   const handleBatchStar = useCallback(
@@ -1584,6 +1711,9 @@ export function App() {
           setSelectedSummary((prev) =>
             prev && changedIds.has(prev.id) ? { ...prev, localStarred: starred } : prev
           );
+          if (effectiveListFilters(listFiltersRef.current, activeQueryRef.current.view).starred) {
+            await refreshMessages();
+          }
         }
         showToast(
           syncFailedText
@@ -1596,7 +1726,7 @@ export function App() {
         showToast(err instanceof Error ? err.message : '批量更新星标失败');
       }
     },
-    [showToast]
+    [refreshMessages, showToast]
   );
 
   const handleUpdateCategories = useCallback(
@@ -2643,7 +2773,10 @@ export function App() {
           ) {
             return;
           }
-          const navList = [...searchResult.localMatches, ...searchResult.remoteMatches];
+          const navList = [
+            ...applyQuickFilters(searchResult.localMatches, activeListFilters),
+            ...applyQuickFilters(searchResult.remoteMatches, activeListFilters),
+          ];
           const nextIdx = step(navList.map((message) => message.id));
           if (nextIdx < 0) return;
           e.preventDefault();
@@ -2665,16 +2798,36 @@ export function App() {
           return;
         }
         // 今日聚焦用当前视图的可见列表；其他视图只用这份列表，避免误开上一份列表的邮件。
-        const navList: MessageSummary[] =
-          activeView === 'today' && todayBriefing
+        if (activeView === 'today') {
+          const navList: MessageSummary[] = todayBriefing
             ? [
                 ...todayBriefing.actionMessages,
                 ...todayBriefing.waitingItems.map((it) => it.message),
                 ...todayBriefing.noiseGroups.flatMap((g) => g.messages),
               ]
-            : activeView === 'today'
-              ? []
-              : messages;
+            : [];
+          const nextIdx = step(navList.map((message) => message.id));
+          if (nextIdx < 0) return;
+          e.preventDefault();
+          void loadMessageDetail(navList[nextIdx]);
+          return;
+        }
+        if (threadGrouping) {
+          const groups = groupMessagesByThread(messages);
+          const rows = flattenVisibleThreadRows(groups, expandedThreadKeys);
+          if (rows.length === 0) return;
+          const currentIdx = visibleRowIndexForMessage(rows, selectedMessageId);
+          const nextIdx =
+            currentIdx === -1
+              ? 0
+              : goNext
+                ? Math.min(currentIdx + 1, rows.length - 1)
+                : Math.max(currentIdx - 1, 0);
+          e.preventDefault();
+          void loadMessageDetail(rows[nextIdx].message);
+          return;
+        }
+        const navList = messages;
         const nextIdx = step(navList.map((message) => message.id));
         if (nextIdx < 0) return;
         e.preventDefault();
@@ -2702,12 +2855,14 @@ export function App() {
   }, [
     accounts,
     activeAccountId,
+    activeListFilters,
     activeView,
     checkedMessageIds.length,
     clearSearch,
     committedSearchQuery,
     composeOpen,
     drafts,
+    expandedThreadKeys,
     selectLocalDraft,
     serverDrafts,
     focusSearch,
@@ -2729,6 +2884,7 @@ export function App() {
     searchResult,
     selectedMessageId,
     settingsOpen,
+    threadGrouping,
     todayBriefing,
   ]);
 
@@ -2902,6 +3058,13 @@ export function App() {
             categoryColorMap={categoryColorMap}
             selectedMessageId={selectedMessageId}
             checkedMessageIds={checkedMessageIds}
+            listFilters={activeListFilters}
+            onToggleListFilter={handleToggleListFilter}
+            onClearListFilters={handleClearListFilters}
+            threadGrouping={threadGrouping}
+            onToggleThreadGrouping={handleToggleThreadGrouping}
+            expandedThreadKeys={expandedThreadKeys}
+            onToggleThreadExpanded={handleToggleThreadExpanded}
             searchQuery={committedSearchQuery}
             searchResult={searchResult}
             searchError={searchError}
