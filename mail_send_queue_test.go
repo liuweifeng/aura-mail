@@ -235,11 +235,15 @@ func seedSendQueueTestMessage(t *testing.T, store *MailStore, id, subject, sende
 	return msg
 }
 
+func sendQueueStringPtr(value string) *string {
+	return &value
+}
+
 func sampleQueueSendInput(key string) EnqueueSendInput {
 	return EnqueueSendInput{
 		Kind:           sendQueueKindSend,
 		IdempotencyKey: key,
-		DraftBody:      "原始正文内容",
+		DraftBody:      sendQueueStringPtr("原始正文内容"),
 		SendMailInput: &SendMailInput{
 			AccountID:       "acc-queue",
 			To:              []string{"bob@example.test"},
@@ -479,7 +483,7 @@ func TestSendQueueDuplicateIdempotencyKeyAndTTL(t *testing.T) {
 }
 
 func TestSendQueueConcurrentDuplicateEnqueueOnlyOneWins(t *testing.T) {
-	svc, _, _, _, _ := newSendQueueTestService(t, 8)
+	svc, store, _, _, _ := newSendQueueTestService(t, 8)
 	dispatcher := &fakeSendQueueDispatcher{}
 	svc.sendQueueDispatchFn = dispatcher.dispatch
 
@@ -511,6 +515,13 @@ func TestSendQueueConcurrentDuplicateEnqueueOnlyOneWins(t *testing.T) {
 	pending, _ := svc.ListPendingSends()
 	if len(pending) != 1 {
 		t.Fatalf("并发去重后队列应只有 1 条：%+v", pending)
+	}
+	drafts, err := store.ListDrafts()
+	if err != nil {
+		t.Fatalf("读取草稿失败：%v", err)
+	}
+	if len(drafts) != 1 {
+		t.Fatalf("并发同幂等键不应重复写入草稿，实际草稿数=%d", len(drafts))
 	}
 }
 
@@ -794,7 +805,7 @@ func TestSendQueueReplyAndForwardDraftMetadata(t *testing.T) {
 			ReplyAll:  true,
 			Body:      "收到，稍后确认",
 		},
-		DraftBody: "收到，稍后确认",
+		DraftBody: sendQueueStringPtr("收到，稍后确认"),
 	})
 	if err != nil {
 		t.Fatalf("回复入队失败：%v", err)
@@ -828,7 +839,7 @@ func TestSendQueueReplyAndForwardDraftMetadata(t *testing.T) {
 			To:        []string{"carol@example.test"},
 			Body:      "请参考转发内容",
 		},
-		DraftBody: "请参考转发内容",
+		DraftBody: sendQueueStringPtr("请参考转发内容"),
 	})
 	if err != nil {
 		t.Fatalf("转发出队失败：%v", err)
@@ -931,6 +942,84 @@ func TestSendQueueValidationAndSettingsDelay(t *testing.T) {
 	if _, err := svc.QueueSendMail(context.Background(), sampleQueueSendInput("readonly-enqueue")); err == nil || !strings.Contains(err.Error(), "只读保护") {
 		t.Fatalf("只读账号入队应被拒绝：%v", err)
 	}
+	// 校验失败释放幂等键占位后，用户修正账号状态可用同一幂等键重试成功
+	acc.ReadOnlyMode = false
+	_ = store.UpsertAccount(acc)
+	retried, err := svc.QueueSendMail(context.Background(), sampleQueueSendInput("readonly-enqueue"))
+	if err != nil {
+		t.Fatalf("确定性拒绝后释放占位应允许同键重试：%v", err)
+	}
+	if _, err := svc.CancelQueuedSend(retried.ID); err != nil {
+		t.Fatalf("清理重试任务失败：%v", err)
+	}
+}
+
+func TestSendQueueExplicitEmptyDraftBodyWithRichSignature(t *testing.T) {
+	svc, store, _, _, _ := newSendQueueTestService(t, 5)
+	input := sampleQueueSendInput("empty-body-key")
+	finalBody := "\n\n--\n示例用户\n示例公司"
+	input.SendMailInput.Body = finalBody
+	input.SendMailInput.BodyHTML = "<p>示例公司</p>"
+	input.DraftBody = sendQueueStringPtr("")
+	view, err := svc.QueueSendMail(context.Background(), input)
+	if err != nil {
+		t.Fatalf("入队失败：%v", err)
+	}
+	stored, err := store.GetLocalDraft(view.DraftID)
+	if err != nil {
+		t.Fatalf("应保存草稿：%v", err)
+	}
+	if stored.Body != "" {
+		t.Fatalf("显式空 DraftBody 应保持空正文，不得回落带签名的最终正文，实际=%q", stored.Body)
+	}
+	result, err := svc.CancelQueuedSend(view.ID)
+	if err != nil || !result.Cancelled || result.Draft == nil {
+		t.Fatalf("取消应返回草稿：%+v err=%v", result, err)
+	}
+	if result.Draft.Body != "" {
+		t.Fatalf("撤销恢复草稿正文应为空，实际=%q", result.Draft.Body)
+	}
+	if result.Snapshot == nil || result.Snapshot.Body != finalBody {
+		t.Fatalf("取消快照仍应保留实际发信正文供参考：%+v", result.Snapshot)
+	}
+}
+
+func TestSendQueuependingSendQueueCountsIncludeDispatching(t *testing.T) {
+	svc, _, _, _, _ := newSendQueueTestService(t, 8)
+	dispatcher := &fakeSendQueueDispatcher{
+		gate:    make(chan struct{}),
+		started: make(chan struct{}, 1),
+	}
+	svc.sendQueueDispatchFn = dispatcher.dispatch
+	view, err := svc.QueueSendMail(context.Background(), sampleQueueSendInput("counts-key-1"))
+	if err != nil {
+		t.Fatalf("入队失败：%v", err)
+	}
+	if queued, dispatching := svc.pendingSendQueueCounts(); queued != 1 || dispatching != 0 {
+		t.Fatalf("入队后计数应为 queued=1 dispatching=0，实际=%d/%d", queued, dispatching)
+	}
+	if err := svc.SendQueuedNow(view.ID); err != nil {
+		t.Fatalf("立即发送失败：%v", err)
+	}
+	select {
+	case <-dispatcher.started:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("等待派发启动超时")
+	}
+	if queued, dispatching := svc.pendingSendQueueCounts(); queued != 0 || dispatching != 1 {
+		t.Fatalf("派发中计数应为 queued=0 dispatching=1，实际=%d/%d", queued, dispatching)
+	}
+	if svc.HasPendingQueuedSends() {
+		t.Fatalf("dispatching 状态不应被误判为仍可撤销的 queued")
+	}
+	if canceled := svc.CancelAllOnQuit(); canceled != 0 {
+		t.Fatalf("CancelAllOnQuit 只取消 queued，不应计入 dispatching，实际=%d", canceled)
+	}
+	close(dispatcher.gate)
+	waitSendQueueCondition(t, 2*time.Second, func() bool {
+		queued, dispatching := svc.pendingSendQueueCounts()
+		return queued == 0 && dispatching == 0 && dispatcher.callCount() == 1
+	})
 }
 
 func waitSendQueueCondition(t *testing.T, timeout time.Duration, cond func() bool) {

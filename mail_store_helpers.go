@@ -1444,6 +1444,71 @@ func (s *MailStore) UpsertMessageAIMeta(meta MessageAIMeta) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return upsertMessageAIMetaExec(s.db, meta)
+}
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+const upsertMessageAIMetaSQL = `
+INSERT INTO message_ai_meta (
+	message_id, category, intent_label, priority, confidence, reason, sensitive_hr,
+	one_line_ask, summary_points_json, deadline, extracted_action_json, intent_replies_json,
+	decision_model, summary_model, decided_at, summarized_at, decision_source, matched_rule_id
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(message_id) DO UPDATE SET
+	category = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.category
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.category
+		WHEN excluded.category != '' THEN excluded.category ELSE message_ai_meta.category END,
+	intent_label = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.intent_label
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.intent_label
+		WHEN excluded.intent_label != '' THEN excluded.intent_label ELSE message_ai_meta.intent_label END,
+	priority = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.priority
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.priority
+		WHEN excluded.priority != '' THEN excluded.priority ELSE message_ai_meta.priority END,
+	confidence = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.confidence
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.confidence
+		WHEN excluded.decided_at > 0 THEN excluded.confidence ELSE message_ai_meta.confidence END,
+	reason = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.reason
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.reason
+		WHEN excluded.reason != '' THEN excluded.reason ELSE message_ai_meta.reason END,
+	sensitive_hr = CASE
+		WHEN excluded.decided_at > 0 AND excluded.decision_source NOT LIKE 'rule_%' AND excluded.decision_source != 'builtin_rule' THEN excluded.sensitive_hr
+		ELSE message_ai_meta.sensitive_hr END,
+	one_line_ask = CASE WHEN excluded.one_line_ask != '' THEN excluded.one_line_ask ELSE message_ai_meta.one_line_ask END,
+	summary_points_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.summary_points_json ELSE message_ai_meta.summary_points_json END,
+	deadline = CASE WHEN excluded.deadline != '' THEN excluded.deadline ELSE message_ai_meta.deadline END,
+	extracted_action_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.extracted_action_json ELSE message_ai_meta.extracted_action_json END,
+	intent_replies_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.intent_replies_json ELSE message_ai_meta.intent_replies_json END,
+	decision_model = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.decision_model
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.decision_model
+		WHEN excluded.decision_model != '' THEN excluded.decision_model ELSE message_ai_meta.decision_model END,
+	summary_model = CASE WHEN excluded.summary_model != '' THEN excluded.summary_model ELSE message_ai_meta.summary_model END,
+	decided_at = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.decided_at
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.decided_at
+		WHEN excluded.decided_at > 0 THEN excluded.decided_at ELSE message_ai_meta.decided_at END,
+	summarized_at = CASE WHEN excluded.summarized_at > 0 THEN excluded.summarized_at ELSE message_ai_meta.summarized_at END,
+	decision_source = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.decision_source
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.decision_source
+		WHEN excluded.decision_source != '' THEN excluded.decision_source
+		ELSE message_ai_meta.decision_source END,
+	matched_rule_id = CASE
+		WHEN excluded.decision_source LIKE 'rule_%' THEN excluded.matched_rule_id
+		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.matched_rule_id
+		WHEN excluded.decided_at > 0 THEN excluded.matched_rule_id
+		ELSE message_ai_meta.matched_rule_id END
+`
+
+func upsertMessageAIMetaExec(exec sqlExecer, meta MessageAIMeta) error {
 	pointsJSON, _ := json.Marshal(nonNilStrings(meta.SummaryPoints))
 	actionJSON := ""
 	if meta.ExtractedAction != nil && strings.TrimSpace(meta.ExtractedAction.Label) != "" {
@@ -1456,31 +1521,10 @@ func (s *MailStore) UpsertMessageAIMeta(meta MessageAIMeta) error {
 		replies = []AIIntentReply{}
 	}
 	repliesJSON, _ := json.Marshal(replies)
-	_, err := s.db.Exec(`
-INSERT INTO message_ai_meta (
-	message_id, category, intent_label, priority, confidence, reason, sensitive_hr,
-	one_line_ask, summary_points_json, deadline, extracted_action_json, intent_replies_json,
-	decision_model, summary_model, decided_at, summarized_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(message_id) DO UPDATE SET
-	category = CASE WHEN excluded.category != '' THEN excluded.category ELSE message_ai_meta.category END,
-	intent_label = CASE WHEN excluded.intent_label != '' THEN excluded.intent_label ELSE message_ai_meta.intent_label END,
-	priority = CASE WHEN excluded.priority != '' THEN excluded.priority ELSE message_ai_meta.priority END,
-	confidence = CASE WHEN excluded.decided_at > 0 THEN excluded.confidence ELSE message_ai_meta.confidence END,
-	reason = CASE WHEN excluded.reason != '' THEN excluded.reason ELSE message_ai_meta.reason END,
-	sensitive_hr = CASE WHEN excluded.decided_at > 0 THEN excluded.sensitive_hr ELSE message_ai_meta.sensitive_hr END,
-	one_line_ask = CASE WHEN excluded.one_line_ask != '' THEN excluded.one_line_ask ELSE message_ai_meta.one_line_ask END,
-	summary_points_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.summary_points_json ELSE message_ai_meta.summary_points_json END,
-	deadline = CASE WHEN excluded.deadline != '' THEN excluded.deadline ELSE message_ai_meta.deadline END,
-	extracted_action_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.extracted_action_json ELSE message_ai_meta.extracted_action_json END,
-	intent_replies_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.intent_replies_json ELSE message_ai_meta.intent_replies_json END,
-	decision_model = CASE WHEN excluded.decision_model != '' THEN excluded.decision_model ELSE message_ai_meta.decision_model END,
-	summary_model = CASE WHEN excluded.summary_model != '' THEN excluded.summary_model ELSE message_ai_meta.summary_model END,
-	decided_at = CASE WHEN excluded.decided_at > 0 THEN excluded.decided_at ELSE message_ai_meta.decided_at END,
-	summarized_at = CASE WHEN excluded.summarized_at > 0 THEN excluded.summarized_at ELSE message_ai_meta.summarized_at END
-`, meta.MessageID, meta.Category, meta.IntentLabel, meta.Priority, meta.Confidence, meta.Reason, boolToInt(meta.SensitiveHR),
+	_, err := exec.Exec(upsertMessageAIMetaSQL,
+		meta.MessageID, meta.Category, meta.IntentLabel, meta.Priority, meta.Confidence, meta.Reason, boolToInt(meta.SensitiveHR),
 		meta.OneLineAsk, string(pointsJSON), meta.Deadline, actionJSON, string(repliesJSON),
-		meta.DecisionModel, meta.SummaryModel, meta.DecidedAt, meta.SummarizedAt)
+		meta.DecisionModel, meta.SummaryModel, meta.DecidedAt, meta.SummarizedAt, meta.DecisionSource, meta.MatchedRuleID)
 	return err
 }
 
@@ -1491,7 +1535,7 @@ func scanMessageAIMeta(r rowScanner) (MessageAIMeta, error) {
 	if err := r.Scan(
 		&m.MessageID, &m.Category, &m.IntentLabel, &m.Priority, &m.Confidence, &m.Reason, &sensitive,
 		&m.OneLineAsk, &pointsJSON, &m.Deadline, &actionJSON, &repliesJSON,
-		&m.DecisionModel, &m.SummaryModel, &m.DecidedAt, &m.SummarizedAt,
+		&m.DecisionModel, &m.SummaryModel, &m.DecidedAt, &m.SummarizedAt, &m.DecisionSource, &m.MatchedRuleID,
 	); err != nil {
 		return MessageAIMeta{}, err
 	}
@@ -1513,7 +1557,7 @@ func (s *MailStore) GetMessageAIMeta(messageID string) (MessageAIMeta, bool, err
 	row := s.db.QueryRow(`
 SELECT message_id, category, intent_label, priority, confidence, reason, sensitive_hr,
 	one_line_ask, summary_points_json, deadline, extracted_action_json, intent_replies_json,
-	decision_model, summary_model, decided_at, summarized_at
+	decision_model, summary_model, decided_at, summarized_at, decision_source, matched_rule_id
 FROM message_ai_meta WHERE message_id = ?`, messageID)
 	meta, err := scanMessageAIMeta(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1541,7 +1585,7 @@ func (s *MailStore) GetMessageAIMetaMap(messageIDs []string) (map[string]Message
 	rows, err := s.db.Query(
 		`SELECT message_id, category, intent_label, priority, confidence, reason, sensitive_hr,
 	one_line_ask, summary_points_json, deadline, extracted_action_json, intent_replies_json,
-	decision_model, summary_model, decided_at, summarized_at
+	decision_model, summary_model, decided_at, summarized_at, decision_source, matched_rule_id
 FROM message_ai_meta WHERE message_id IN (`+strings.Join(placeholders, ",")+`)`,
 		args...,
 	)

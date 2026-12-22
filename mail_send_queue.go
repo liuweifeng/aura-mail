@@ -62,6 +62,9 @@ func (s *MailService) ensureSendQueueLocked() {
 	if s.sendQueueRecentKeys == nil {
 		s.sendQueueRecentKeys = make(map[string]int64)
 	}
+	if s.sendQueueReservedKeys == nil {
+		s.sendQueueReservedKeys = make(map[string]int64)
+	}
 }
 
 func (s *MailService) scheduleSendQueueTimer(delay time.Duration, fn func()) func() {
@@ -85,6 +88,9 @@ func (s *MailService) cleanupSendQueueRecentKeysLocked(nowMs int64) {
 func (s *MailService) sendQueueKeyInUseLocked(key string, nowMs int64) bool {
 	s.cleanupSendQueueRecentKeysLocked(nowMs)
 	if _, dup := s.sendQueueRecentKeys[key]; dup {
+		return true
+	}
+	if _, dup := s.sendQueueReservedKeys[key]; dup {
 		return true
 	}
 	for _, item := range s.sendQueue {
@@ -433,9 +439,10 @@ func (s *MailService) prepareQueuedSend(store *MailStore, input EnqueueSendInput
 	}
 
 	// 撤销恢复时尽量还原用户编辑区的原始正文（而非附带发信渲染签名的最终正文），避免恢复后重复追加签名。
-	draftBody := input.DraftBody
-	if draftBody == "" {
-		draftBody = body
+	// DraftBody 为指针：显式空串表示用户正文确实为空（例如仅富文本签名/纯附件邮件），nil 才回落到载荷正文。
+	draftBody := body
+	if input.DraftBody != nil {
+		draftBody = *input.DraftBody
 	}
 	draft := LocalDraft{
 		ID:               draftID,
@@ -528,10 +535,15 @@ func (s *MailService) QueueSendMail(ctx context.Context, input EnqueueSendInput)
 		s.sendQueueMu.Unlock()
 		return PendingSendView{}, errors.New("该发送请求已提交，请勿重复发送")
 	}
+	// 先占位幂等键，阻止并发同键请求穿透首次检查后各自写草稿；校验/落库失败会在下方释放占位。
+	s.sendQueueReservedKeys[key] = nowMs
 	s.sendQueueMu.Unlock()
 
 	prepared, err := s.prepareQueuedSend(store, input, now)
 	if err != nil {
+		s.sendQueueMu.Lock()
+		delete(s.sendQueueReservedKeys, key)
+		s.sendQueueMu.Unlock()
 		return PendingSendView{}, err
 	}
 	delaySeconds := store.GetSendSettings().UndoSendSeconds
@@ -560,12 +572,14 @@ func (s *MailService) QueueSendMail(ctx context.Context, input EnqueueSendInput)
 
 	s.sendQueueMu.Lock()
 	s.ensureSendQueueLocked()
-	if s.sendQueueKeyInUseLocked(key, s.sendQueueNow().UnixMilli()) {
+	delete(s.sendQueueReservedKeys, key)
+	nowAtInsertMs := s.sendQueueNow().UnixMilli()
+	if _, dup := s.sendQueueRecentKeys[key]; dup {
 		s.sendQueueMu.Unlock()
 		return PendingSendView{}, errors.New("该发送请求已提交，请勿重复发送")
 	}
 	s.sendQueue[item.ID] = item
-	s.sendQueueRecentKeys[key] = nowMs
+	s.sendQueueRecentKeys[key] = nowAtInsertMs
 	cancel := s.scheduleSendQueueTimer(time.Duration(delaySeconds)*time.Second, func() {
 		s.dispatchQueuedSendByTimer(item.ID)
 	})
@@ -792,16 +806,28 @@ func (s *MailService) dispatchQueuedSendDefault(ctx context.Context, item Pendin
 	}
 }
 
-// HasPendingQueuedSends 返回是否仍有尚在撤销窗口内（queued）的待发任务。
-func (s *MailService) HasPendingQueuedSends() bool {
+// pendingSendQueueCounts 返回当前仍处于撤销窗口内（queued）与已进入发送通道（dispatching）的任务数量。
+func (s *MailService) pendingSendQueueCounts() (queued int, dispatching int) {
 	s.sendQueueMu.Lock()
 	defer s.sendQueueMu.Unlock()
 	for _, item := range s.sendQueue {
-		if item != nil && item.State == SendQueueStateQueued {
-			return true
+		if item == nil {
+			continue
+		}
+		switch item.State {
+		case SendQueueStateQueued:
+			queued++
+		case SendQueueStateDispatching:
+			dispatching++
 		}
 	}
-	return false
+	return queued, dispatching
+}
+
+// HasPendingQueuedSends 返回是否仍有尚在撤销窗口内（queued）的待发任务。
+func (s *MailService) HasPendingQueuedSends() bool {
+	queued, _ := s.pendingSendQueueCounts()
+	return queued > 0
 }
 
 // CancelAllOnQuit 在应用退出前原子取消全部 queued 任务并保留草稿，返回被取消数量；绝不静默偷发。
@@ -860,6 +886,9 @@ func (s *MailService) stopSendQueueOnClose() {
 	for id, cancel := range s.sendQueueTimers {
 		cancel()
 		delete(s.sendQueueTimers, id)
+	}
+	for key := range s.sendQueueReservedKeys {
+		delete(s.sendQueueReservedKeys, key)
 	}
 	s.sendQueueMu.Unlock()
 }

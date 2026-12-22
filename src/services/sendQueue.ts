@@ -196,6 +196,17 @@ export function formatSendFailureHint(error?: string): string {
   return '发送结果未知，草稿已保留；请先到「已发送」确认后再决定是否重试，避免重复发送。';
 }
 
+/**
+ * 队列请求被后端确定性拒绝（校验失败、账号暂停/只读、草稿落库失败等）后允许轮换幂等键；
+ * 唯独「请勿重复发送」说明该键已在队列/短期幂等表内，保留原键避免换键造成重复投递。
+ */
+export function shouldRotateSendIdempotencyKey(errorMessage?: string): boolean {
+  const message = (errorMessage || '').trim();
+  if (!message) return false;
+  if (message.includes('请勿重复发送')) return false;
+  return true;
+}
+
 export function createSendIdempotencyKey(): string {
   try {
     const cryptoObj = globalThis.crypto;
@@ -393,7 +404,8 @@ export function buildRestoredComposeFromCancel(
       cc: draft?.cc || joinRecipients(snapshot?.cc) || recoveryDraft?.cc || '',
       bcc: draft?.bcc || joinRecipients(snapshot?.bcc) || recoveryDraft?.bcc || '',
       subject: draft?.subject || snapshot?.subject || recoveryDraft?.subject || '',
-      body: draft?.body || snapshot?.body || recoveryDraft?.body || '',
+      // 显式空正文必须优先于带纯文本签名的发送快照，避免撤销后多出一段签名并在重发时重复追加。
+      body: draft?.body ?? recoveryDraft?.body ?? snapshot?.body ?? '',
       remoteId: draft?.remoteId || recoveryDraft?.remoteId,
       syncedToServer: draft?.syncedToServer ?? recoveryDraft?.syncedToServer,
       updatedAt: draft?.updatedAt || recoveryDraft?.updatedAt || Date.now(),

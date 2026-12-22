@@ -53,7 +53,11 @@ import { aiSubjectToApply } from '../services/composeAISubject';
 import { consumeEscapeKey } from '../services/escapeKey';
 import { DEFAULT_SEND_GUARD_SETTINGS, evaluateSendGuards } from '../services/sendGuard';
 import type { SendGuardSettings, SendGuardWarning } from '../services/sendGuard';
-import { createSendIdempotencyKey, normalizeUndoSendSeconds } from '../services/sendQueue';
+import {
+  createSendIdempotencyKey,
+  normalizeUndoSendSeconds,
+  shouldRotateSendIdempotencyKey,
+} from '../services/sendQueue';
 import { sanitizeMailHtml } from '../utils/mailReaderTools';
 import {
   isRichHtmlSignature,
@@ -195,8 +199,9 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   // 发送异步锁：富文本签名转换是异步的，避免连点或确认期间重复触发真实发送
   const sendLockRef = useRef(false);
-  // 同一次发送意图复用幂等键，避免 IPC 重试或连点导致重复入队
+  // 同一次发送意图复用幂等键，避免 IPC 重试或连点导致重复入队；内容实质变化时允许轮换新键
   const idempotencyKeyRef = useRef('');
+  const idempotencyKeyFingerprintRef = useRef('');
   const lastSavedSnapshotRef = useRef<string>('');
   const draftIdRef = useRef<string>('');
   const remoteIdRef = useRef<string>('');
@@ -297,6 +302,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     setIncludeRichSignature(restore?.includeRichSignature ?? true);
     setGuardWarnings([]);
     idempotencyKeyRef.current = '';
+    idempotencyKeyFingerprintRef.current = '';
     lastSavedSnapshotRef.current = makeSnapshot(
       initAccId,
       initTo,
@@ -870,6 +876,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       autoSaveTimerRef.current = null;
     }
     const activeDraftId = draftIdRef.current || draftId || undefined;
+    let attemptedQueueSend = false;
     try {
       // 渲染 Markdown 为兼容邮件客户端的内联样式 HTML，仅附带正文中实际引用到的内联截图
       const mainBodyHtml = body.trim() ? renderMarkdownToEmailHTML(body) : '';
@@ -952,8 +959,22 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       // 发信前防呆确认完成后才进入延迟缓冲：先把最新草稿落库并携带可恢复快照入队，
       // 倒计时期间零出网，撤销可完整回到撰写窗口。
       if (undoSendSeconds > 0 && onQueueSend) {
-        const idempotencyKey = idempotencyKeyRef.current || createSendIdempotencyKey();
-        idempotencyKeyRef.current = idempotencyKey;
+        attemptedQueueSend = true;
+        const currentFingerprint = JSON.stringify([
+          makeSnapshot(selectedAccount.id, to, cc, bcc, subject, body),
+          attachmentPaths,
+          activeInlineAttachments.map((att) => [att.contentId, att.path, att.name]),
+          highImportance,
+          includeRichSignature,
+        ]);
+        if (
+          !idempotencyKeyRef.current ||
+          idempotencyKeyFingerprintRef.current !== currentFingerprint
+        ) {
+          idempotencyKeyRef.current = createSendIdempotencyKey();
+          idempotencyKeyFingerprintRef.current = currentFingerprint;
+        }
+        const idempotencyKey = idempotencyKeyRef.current;
         const savedDraft = await onSaveDraft(
           {
             id: activeDraftId || '',
@@ -1007,6 +1028,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
         };
         await onQueueSend(queueInput, recovery);
         idempotencyKeyRef.current = '';
+        idempotencyKeyFingerprintRef.current = '';
         onClose();
         return;
       }
@@ -1020,6 +1042,10 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       }
       onClose();
     } catch (err) {
+      if (attemptedQueueSend && shouldRotateSendIdempotencyKey(err instanceof Error ? err.message : '')) {
+        idempotencyKeyRef.current = '';
+        idempotencyKeyFingerprintRef.current = '';
+      }
       setErrorMsg(err instanceof Error ? err.message : '发送邮件失败');
     } finally {
       sendLockRef.current = false;

@@ -16,6 +16,7 @@ import {
   normalizeUndoSendSeconds,
   remainingSendSeconds,
   SEND_QUEUE_FAILURE_MAX,
+  shouldRotateSendIdempotencyKey,
   SEND_QUEUE_TOAST_MAX_ACTIVE,
   sendQueueProgressPercent,
   UNDO_SEND_SECONDS_OPTIONS,
@@ -96,6 +97,14 @@ describe('状态文案与幂等键', () => {
     assert.match(formatSendFailureHint('SMTP 连接中断，发送结果未知'), /避免重复发送/);
     assert.match(formatSendFailureHint(''), /发送结果未知/);
     assert.match(formatSendFailureHint(''), /避免重复发送/);
+  });
+
+  it('确定性拒绝后允许轮换幂等键，但「请勿重复发送」必须保留原键', () => {
+    assert.equal(shouldRotateSendIdempotencyKey('该账号当前已暂停使用，请在设置中恢复后再发送'), true);
+    assert.equal(shouldRotateSendIdempotencyKey('保存待发草稿失败：database busy'), true);
+    assert.equal(shouldRotateSendIdempotencyKey('该发送请求已提交，请勿重复发送'), false);
+    assert.equal(shouldRotateSendIdempotencyKey(''), false);
+    assert.equal(shouldRotateSendIdempotencyKey(undefined), false);
   });
 
   it('每次生成不同的幂等键', () => {
@@ -311,6 +320,23 @@ describe('撤销恢复撰写窗口快照', () => {
     assert.equal(restored?.inlineImages[0].previewDataUrl, '');
     assert.equal(restored?.highImportance, true);
     assert.equal(restored?.includeRichSignature, true);
+  });
+
+  it('显式空正文时不得回落到带纯文本签名的发送快照正文', () => {
+    const restored = buildRestoredComposeFromCancel({
+      ...cancelResult,
+      draft: { ...cancelResult.draft, body: '' },
+      snapshot: {
+        ...cancelResult.snapshot,
+        body: '\n\n--\n示例用户\n示例公司',
+      },
+    }, {
+      mode: 'forward',
+      draft: { id: 'draft-1', body: '' },
+    });
+    assert.ok(restored);
+    assert.equal(restored?.draft.body, '');
+    assert.equal(restored?.mode, 'forward');
   });
 
   it('kind 到撰写模式映射覆盖 send/reply/reply-all/forward', () => {

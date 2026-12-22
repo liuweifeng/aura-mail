@@ -78,6 +78,7 @@ type MailService struct {
 	sendQueue               map[string]*PendingSendItem
 	sendQueueTimers         map[string]func()
 	sendQueueRecentKeys     map[string]int64 // idempotencyKey -> 首次入队/派发时刻（Unix 毫秒），TTL 10 分钟惰性清理
+	sendQueueReservedKeys   map[string]int64 // 入队落库前的幂等键占位，避免并发同键重复写草稿
 	sendQueueNowFn          func() time.Time // 可选时间源，便于单测确定性验证队列倒计时与幂等键 TTL
 	sendQueueTimerFn        func(time.Duration, func()) func()
 	sendQueueDispatchFn     func(context.Context, PendingSendItem) error

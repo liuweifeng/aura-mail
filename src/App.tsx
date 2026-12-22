@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Folder as FolderIcon, FolderInput, FolderPlus, Loader2, Pencil, RotateCcw, Search, Trash2, X } from 'lucide-react';
 import { ComposeContext, ComposeDraftModal } from './components/ComposeDraftModal';
 import type { ComposeRecovery } from './components/ComposeDraftModal';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { SendQueueToast } from './components/SendQueueToast';
 import { MailDetailPane } from './components/MailDetailPane';
 import { MailListPane } from './components/MailListPane';
@@ -30,6 +31,7 @@ import {
   AttachmentMeta,
   CacheStats,
   CategoryPreset,
+  ClassificationRule,
   DraftAttachmentRef,
   EnqueueSendInput,
   Folder,
@@ -46,6 +48,8 @@ import {
   MessageSummary,
   PendingSendView,
   ReplyMailInput,
+  SaveClassificationRuleInput,
+  SaveRuleResult,
   SearchResult,
   SendMailInput,
   SendQueueUpdatedPayload,
@@ -86,7 +90,22 @@ import {
   createReadCommitTracker,
   shouldMarkReadOnOpen,
 } from './services/progressiveDisclosure';
+import {
+  buildClassificationRuleInput,
+  matchRuleForMessage,
+  ruleMatchLabel,
+  ruleToSaveInput,
+} from './services/classificationRules';
+import {
+  ClassificationCorrectionDialog,
+  ClassificationCorrectionSubmit,
+} from './components/ClassificationCorrectionDialog';
 import { formatSnoozeLabel } from './services/snoozePresets';
+import {
+  isImeComposingEvent,
+  isPaletteShortcut,
+  type CommandPaletteSettingsSection,
+} from './services/commandPalette';
 import {
   applyPendingSendList,
   applySendQueueEvent,
@@ -174,6 +193,7 @@ export function App() {
   const [drafts, setDrafts] = useState<LocalDraft[]>([]);
   const [serverDrafts, setServerDrafts] = useState<MessageSummary[]>([]);
   const [categoryPresets, setCategoryPresets] = useState<CategoryPreset[]>([]);
+  const [classificationRules, setClassificationRules] = useState<ClassificationRule[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats>(INITIAL_STATS);
 
   const [activeView, setActiveView] = useState<SidebarView>('inbox');
@@ -243,6 +263,10 @@ export function App() {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const searchSeqRef = useRef(0);
+  // 从命令面板跳转「搜服务器历史」时，让既有的防抖检索直接带上远端历史检索。
+  const pendingSearchIncludeRemoteRef = useRef<{ query: string; includeRemote: boolean } | null>(
+    null
+  );
 
   // 仅本次运行有效：每份列表（账号 + 视图 + 文件夹）记住上次打开的邮件。退出即丢。
   const listMemoryRef = useRef(new Map<string, string>());
@@ -419,6 +443,7 @@ export function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('accounts');
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeCtx, setComposeCtx] = useState<ComposeContext | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [pendingDeleteMsgs, setPendingDeleteMsgs] = useState<MessageSummary[]>([]);
   const [deleting, setDeleting] = useState(false);
 
@@ -435,10 +460,21 @@ export function App() {
   const [moveFilter, setMoveFilter] = useState('');
   const [movingBusy, setMovingBusy] = useState(false);
 
-  // Toast 轻提示
-  const [toast, setToast] = useState<string | null>(null);
+  // 分类纠偏对话框
+  const [correctionTarget, setCorrectionTarget] = useState<MessageSummary | null>(null);
+  const [ruleSaving, setRuleSaving] = useState(false);
+
+  // Toast 轻提示（可附「撤销」动作）
+  const [toast, setToast] = useState<{
+    text: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
   const showToast = useCallback((text: string) => {
-    setToast(text);
+    setToast({ text });
+  }, []);
+  const showActionToast = useCallback((text: string, actionLabel: string, onAction: () => void) => {
+    setToast({ text, actionLabel, onAction });
   }, []);
 
   // Undo Send 延迟发送队列 UI 状态（活跃倒计时条目 + 失败警示条）
@@ -449,7 +485,7 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 3600);
+    const timer = window.setTimeout(() => setToast(null), toast.actionLabel ? 7000 : 3600);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -487,8 +523,9 @@ export function App() {
       mailClient.listServerDrafts('all'),
       mailClient.getCacheStats(),
       mailClient.listCategoryPresets('all'),
+      mailClient.listClassificationRules('all'),
     ]);
-    const [accsRes, foldersRes, draftsRes, srvDraftsRes, statsRes, presetsRes] = results;
+    const [accsRes, foldersRes, draftsRes, srvDraftsRes, statsRes, presetsRes, rulesRes] = results;
     // 文件夹快照使用独立序号守卫，避免局部 refreshFoldersOnly 吞掉全量账号/草稿更新
     if (foldersReqId === foldersReqIdRef.current && foldersRes.status === 'fulfilled') {
       setFolders(foldersRes.value);
@@ -499,6 +536,7 @@ export function App() {
     if (srvDraftsRes.status === 'fulfilled') setServerDrafts(srvDraftsRes.value);
     if (statsRes.status === 'fulfilled') setCacheStats(statsRes.value);
     if (presetsRes.status === 'fulfilled') setCategoryPresets(presetsRes.value);
+    if (rulesRes.status === 'fulfilled') setClassificationRules(rulesRes.value);
     if (
       accsRes.status === 'fulfilled' &&
       draftsRes.status === 'fulfilled' &&
@@ -1416,6 +1454,51 @@ export function App() {
     setSearching(false);
   }, []);
 
+  const handleSelectView = useCallback(
+    (view: SidebarView) => {
+      setActiveView(view);
+      setActiveFolderId(null);
+      setCheckedMessageIds([]);
+      clearSearch();
+    },
+    [clearSearch]
+  );
+
+  const handleSelectAccount = useCallback(
+    (accountId: string) => {
+      setActiveAccountId(accountId);
+      setActiveFolderId(null);
+      setCheckedMessageIds([]);
+      if (activeView === 'folder') {
+        setActiveView('inbox');
+      }
+    },
+    [activeView]
+  );
+
+  const handleSelectFolder = useCallback(
+    (accountId: string, folderId: string) => {
+      activeQueryRef.current = { accountId, folderId, view: 'folder' };
+      setActiveAccountId(accountId);
+      setActiveFolderId(folderId);
+      setActiveView('folder');
+      setCheckedMessageIds([]);
+      clearSearch();
+      // 后台触发一次该文件夹的只读刷新；仅在用户仍停留在此文件夹时更新列表
+      void mailClient
+        .syncFolder(accountId, folderId)
+        .then(() => {
+          void refreshMetadata();
+          const cur = activeQueryRef.current;
+          if (cur.view === 'folder' && cur.folderId === folderId && cur.accountId === accountId) {
+            void refreshMessages(cur);
+          }
+        })
+        .catch(() => {});
+    },
+    [clearSearch, refreshMessages, refreshMetadata]
+  );
+
   // 点击「新邮件」系统通知：定位目标邮件所在账号/文件夹，切到对应视图并打开详情
   const openMessageFromNotification = useCallback(
     async (messageId: string) => {
@@ -1565,14 +1648,44 @@ export function App() {
   useEffect(() => {
     const q = committedSearchQuery.trim();
     if (!q) {
+      pendingSearchIncludeRemoteRef.current = null;
       setSearchResult(null);
       return;
     }
+    const pending = pendingSearchIncludeRemoteRef.current;
+    const includeRemote = pending && pending.query === q ? pending.includeRemote : false;
+    if (pending && pending.query !== q) {
+      pendingSearchIncludeRemoteRef.current = null;
+    }
     const timer = window.setTimeout(() => {
-      void handleRunSearch(false, q);
+      if (pendingSearchIncludeRemoteRef.current?.query === q) {
+        pendingSearchIncludeRemoteRef.current = null;
+      }
+      void handleRunSearch(includeRemote, q);
     }, 180);
     return () => window.clearTimeout(timer);
   }, [committedSearchQuery, handleRunSearch]);
+
+  // 命令面板的「在主列表中打开完整搜索结果 / 搜服务器历史」复用既有双轨搜索状态：
+  // 查询词变化时交由上面的防抖 effect 发起对应检索；查询词未变时直接重新检索。
+  const openSearchInMainList = useCallback(
+    (rawQuery: string, includeRemote: boolean) => {
+      const q = rawQuery.trim();
+      if (!q) return;
+      setCommandPaletteOpen(false);
+      setSearchQuery(q);
+      if (committedSearchQueryRef.current.trim() === q) {
+        pendingSearchIncludeRemoteRef.current = null;
+        setSearchResult(null);
+        setSearchError(null);
+        void handleRunSearch(includeRemote, q);
+        return;
+      }
+      pendingSearchIncludeRemoteRef.current = { query: q, includeRemote };
+      setCommittedSearchQuery(q);
+    },
+    [handleRunSearch]
+  );
 
   const handleSearchSender = useCallback((query: string) => {
     const request = contactSearchRequest(query, committedSearchQuery);
@@ -1771,6 +1884,205 @@ export function App() {
       setAiRetrying(false);
     }
   }, [activeAccountId, activeView, aiRetrying, refreshMessages, refreshTodayBriefing, showToast]);
+
+  const refreshAfterClassificationChange = useCallback(async () => {
+    await Promise.allSettled([
+      refreshMessages(),
+      refreshMetadata(),
+      refreshTodayBriefing(activeQueryRef.current.accountId),
+      mailClient.refreshMenuBarOverview(false),
+    ]);
+    const current = selectedSummaryRef.current;
+    if (current) {
+      void loadMessageDetail(current, { markRead: false, remember: false });
+    }
+  }, [loadMessageDetail, refreshMessages, refreshMetadata, refreshTodayBriefing]);
+
+  const handleUndoClassificationChange = useCallback(
+    async (result: SaveRuleResult) => {
+      try {
+        await mailClient.deleteClassificationRule(result.rule.id, result.previousMetas || []);
+        if (result.previousRule) {
+          await mailClient.saveClassificationRule(ruleToSaveInput(result.previousRule));
+        }
+        await refreshAfterClassificationChange();
+        showToast('已撤销分类规则更改');
+      } catch (err) {
+        showToast(err instanceof Error ? `撤销失败：${err.message}` : '撤销分类规则失败');
+      }
+    },
+    [refreshAfterClassificationChange, showToast]
+  );
+
+  const saveClassificationRuleWithFeedback = useCallback(
+    async (input: SaveClassificationRuleInput, successLabel: string) => {
+      const result = await mailClient.saveClassificationRule(input);
+      await refreshAfterClassificationChange();
+      const affected = result.affectedCount > 0 ? `，已即时生效 ${result.affectedCount} 封` : '';
+      const overwritten = result.previousRule
+        ? `（已覆盖原有${result.previousRule.isVip ? ' VIP ' : ''}规则）`
+        : '';
+      showActionToast(`${successLabel}${affected}${overwritten}`, '撤销', () => {
+        void handleUndoClassificationChange(result);
+      });
+      return result;
+    },
+    [handleUndoClassificationChange, refreshAfterClassificationChange, showActionToast]
+  );
+
+  const restoreDeletedRuleWithFeedback = useCallback(
+    (rule: ClassificationRule, successLabel: string) => {
+      showActionToast(successLabel, '撤销', () => {
+        void (async () => {
+          try {
+            await mailClient.saveClassificationRule(ruleToSaveInput(rule));
+            await refreshAfterClassificationChange();
+            showToast('已恢复分类规则');
+          } catch (err) {
+            showToast(err instanceof Error ? `恢复规则失败：${err.message}` : '恢复分类规则失败');
+          }
+        })();
+      });
+    },
+    [refreshAfterClassificationChange, showActionToast, showToast]
+  );
+
+  const handleQuickVip = useCallback(
+    async (msg: MessageSummary) => {
+      try {
+        const active = matchRuleForMessage(classificationRules, msg);
+        if (active && active.isVip) {
+          await mailClient.deleteClassificationRule(active.id, []);
+          await refreshAfterClassificationChange();
+          restoreDeletedRuleWithFeedback(active, `已取消 VIP（${ruleMatchLabel(active)}）`);
+          return;
+        }
+        let input = buildClassificationRuleInput({
+          message: msg,
+          scope: 'sender',
+          actionCategory: 'action',
+          accountScope: 'account',
+          isVip: true,
+        });
+        if (!input) {
+          input = buildClassificationRuleInput({
+            message: msg,
+            scope: 'message',
+            actionCategory: 'action',
+            accountScope: 'account',
+            isVip: true,
+          });
+        }
+        if (!input) {
+          showToast('该邮件无法设为 VIP');
+          return;
+        }
+        await saveClassificationRuleWithFeedback(input, '已设为 VIP（始终待你行动）');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '设置 VIP 失败');
+      }
+    },
+    [
+      classificationRules,
+      refreshAfterClassificationChange,
+      restoreDeletedRuleWithFeedback,
+      saveClassificationRuleWithFeedback,
+      showToast,
+    ]
+  );
+
+  const handleQuickFold = useCallback(
+    async (msg: MessageSummary, matchType: 'sender_email' | 'sender_domain') => {
+      try {
+        const active = matchRuleForMessage(classificationRules, msg);
+        if (
+          active &&
+          !active.isVip &&
+          active.actionCategory === 'system' &&
+          active.matchType === matchType
+        ) {
+          await mailClient.deleteClassificationRule(active.id, []);
+          await refreshAfterClassificationChange();
+          restoreDeletedRuleWithFeedback(
+            active,
+            `已取消折叠通知（${ruleMatchLabel(active)}）`
+          );
+          return;
+        }
+        const input = buildClassificationRuleInput({
+          message: msg,
+          scope: matchType === 'sender_email' ? 'sender' : 'domain',
+          actionCategory: 'system',
+          accountScope: 'account',
+        });
+        if (!input) {
+          showToast(
+            matchType === 'sender_email'
+              ? '发件人邮箱无效，无法按发件人设置规则'
+              : '发件人域名无效，无法按域名设置规则'
+          );
+          return;
+        }
+        await saveClassificationRuleWithFeedback(
+          input,
+          matchType === 'sender_email'
+            ? '已始终折叠此发件人通知'
+            : '已始终折叠此域名通知'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '设置折叠规则失败');
+      }
+    },
+    [
+      classificationRules,
+      refreshAfterClassificationChange,
+      restoreDeletedRuleWithFeedback,
+      saveClassificationRuleWithFeedback,
+      showToast,
+    ]
+  );
+
+  const handleOpenClassificationCorrection = useCallback((msg: MessageSummary) => {
+    setCorrectionTarget(msg);
+  }, []);
+
+  const handleSubmitClassificationCorrection = useCallback(
+    async (payload: ClassificationCorrectionSubmit) => {
+      if (ruleSaving) return;
+      const input = buildClassificationRuleInput({
+        message: payload.message,
+        scope: payload.scope,
+        actionCategory: payload.actionCategory,
+        accountScope: payload.accountScope,
+      });
+      if (!input) {
+        showToast('发件人邮箱或域名无效，仅支持「仅此封」');
+        return;
+      }
+      setRuleSaving(true);
+      try {
+        const targetLabel =
+          payload.actionCategory === 'action'
+            ? '已修正为待你行动'
+            : payload.actionCategory === 'system'
+              ? '已修正为系统通知'
+              : '已修正为仅知悉';
+        const scopeLabel =
+          payload.scope === 'message'
+            ? '仅此封'
+            : payload.scope === 'sender'
+              ? `今后来自 ${input.matchValue}`
+              : `今后来自域名 ${input.matchValue}`;
+        await saveClassificationRuleWithFeedback(input, `${targetLabel}（${scopeLabel}）`);
+        setCorrectionTarget(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '修正分类失败');
+      } finally {
+        setRuleSaving(false);
+      }
+    },
+    [ruleSaving, saveClassificationRuleWithFeedback, showToast]
+  );
 
   const handleComposeFollowUp = useCallback(
     (item: WaitingFollowUpItem) => {
@@ -2559,19 +2871,23 @@ export function App() {
     setSendQueueUi((prev) => dismissSendQueueFailure(prev, queueId));
   }, []);
 
+  // 用 ref 持有最新事件处理函数，队列订阅仅在挂载时建立一次，避免切换目录/筛选反复退订重订。
+  const handleSendQueueUpdatedRef = useRef(handleSendQueueUpdated);
+  handleSendQueueUpdatedRef.current = handleSendQueueUpdated;
+
   useEffect(() => {
     const off = mailClient.onSendQueueUpdated((payload) => {
-      handleSendQueueUpdated(payload);
+      handleSendQueueUpdatedRef.current(payload);
     });
     void mailClient
       .listPendingSends()
       .then((items) => {
-        if (!Array.isArray(items) || items.length === 0) return;
+        if (!Array.isArray(items)) return;
         setSendQueueUi((prev) => applyPendingSendList(prev, items));
       })
       .catch(() => {});
     return off;
-  }, [handleSendQueueUpdated]);
+  }, []);
 
   const handleDeleteDraft = useCallback(
     async (draftId: string) => {
@@ -2626,10 +2942,61 @@ export function App() {
     [refreshMetadata, selectLocalDraft, showToast]
   );
 
-  const focusSearch = useCallback(() => {
-    searchInputRef.current?.focus();
-    searchInputRef.current?.select();
+  // ⌘K 全局命令面板：与原生菜单「搜索邮件」共用同一开关，并去重同一次按键的双路事件。
+  const lastCommandPaletteToggleRef = useRef(0);
+  const otherModalOpenRef = useRef(false);
+  otherModalOpenRef.current =
+    settingsOpen ||
+    composeOpen ||
+    Boolean(snoozePicker) ||
+    pendingDeleteMsgs.length > 0 ||
+    Boolean(pendingDeleteFolder) ||
+    Boolean(folderDialog) ||
+    movingMsgs.length > 0;
+
+  const toggleCommandPalette = useCallback(() => {
+    const now = Date.now();
+    if (now - lastCommandPaletteToggleRef.current < 120) return;
+    lastCommandPaletteToggleRef.current = now;
+    setCommandPaletteOpen((open) => {
+      if (open) return false;
+      if (otherModalOpenRef.current) return false;
+      return true;
+    });
   }, []);
+
+  const closeCommandPalette = useCallback(() => setCommandPaletteOpen(false), []);
+
+  const handlePaletteCompose = useCallback(() => {
+    setComposeCtx({
+      mode: 'compose',
+      draft: { accountId: activeAccountId !== 'all' ? activeAccountId : accounts[0]?.id || '' },
+    });
+    setComposeOpen(true);
+  }, [accounts, activeAccountId]);
+
+  const handlePaletteSettings = useCallback((section: CommandPaletteSettingsSection) => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  }, []);
+
+  const handleOpenMessageFromPalette = useCallback(
+    (messageId: string) => {
+      setCommandPaletteOpen(false);
+      void openMessageFromNotification(messageId);
+    },
+    [openMessageFromNotification]
+  );
+
+  const handleOpenFullSearch = useCallback(
+    (query: string) => openSearchInMainList(query, false),
+    [openSearchInMainList]
+  );
+
+  const handleSearchServerHistory = useCallback(
+    (query: string) => openSearchInMainList(query, true),
+    [openSearchInMainList]
+  );
 
   useEffect(() => {
     const pending = pendingServerDraftRef.current;
@@ -2657,7 +3024,7 @@ export function App() {
           void handleSyncAllOrActive();
           break;
         case 'search':
-          focusSearch();
+          toggleCommandPalette();
           break;
         case 'check-updates':
           setSettingsSection('updates');
@@ -2666,7 +3033,7 @@ export function App() {
           break;
       }
     });
-  }, [focusSearch, handleSyncAllOrActive, updater.checkForUpdates]);
+  }, [handleSyncAllOrActive, toggleCommandPalette, updater.checkForUpdates]);
 
   // 响应顶部菜单栏 AI 简报面板唤醒指令（严守 Draft-Only：回复与催办仅打开草稿撰写弹窗）
   const handleMainWindowCommand = useCallback(
@@ -2843,7 +3210,16 @@ export function App() {
     ];
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) {
+      const keyInfo = {
+        key: e.key,
+        isComposing: e.isComposing,
+        keyCode: e.keyCode,
+        shiftKey: e.shiftKey,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+      };
+      if (isImeComposingEvent(keyInfo)) {
         return;
       }
       if (snoozePicker) {
@@ -2854,9 +3230,17 @@ export function App() {
         }
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+      if (isPaletteShortcut(keyInfo)) {
         e.preventDefault();
-        focusSearch();
+        toggleCommandPalette();
+        return;
+      }
+      // 命令面板打开时，其余审阅快捷键全部让位给面板内部的键盘导航（Esc 兜底关闭）。
+      if (commandPaletteOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setCommandPaletteOpen(false);
+        }
         return;
       }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key === ',') {
@@ -3029,7 +3413,8 @@ export function App() {
     drafts,
     selectLocalDraft,
     serverDrafts,
-    focusSearch,
+    commandPaletteOpen,
+    toggleCommandPalette,
     folderDialog,
     handleArchiveLocal,
     handleExitTodayReading,
@@ -3087,6 +3472,7 @@ export function App() {
     settingsOpen ||
     composeOpen ||
     Boolean(snoozePicker) ||
+    commandPaletteOpen ||
     pendingDeleteMsgs.length > 0 ||
     Boolean(pendingDeleteFolder) ||
     Boolean(folderDialog) ||
@@ -3109,50 +3495,14 @@ export function App() {
         searchQuery={searchQuery}
         searching={searching}
         showShortcutHints={showShortcutHints}
-        onSelectView={(v) => {
-          setActiveView(v);
-          setActiveFolderId(null);
-          setCheckedMessageIds([]);
-          clearSearch();
-        }}
-        onSelectAccount={(accId) => {
-          setActiveAccountId(accId);
-          setActiveFolderId(null);
-          setCheckedMessageIds([]);
-          if (activeView === 'folder') {
-            setActiveView('inbox');
-          }
-        }}
-        onSelectFolder={(accId, folderId) => {
-          activeQueryRef.current = { accountId: accId, folderId, view: 'folder' };
-          setActiveAccountId(accId);
-          setActiveFolderId(folderId);
-          setActiveView('folder');
-          setCheckedMessageIds([]);
-          clearSearch();
-          // 后台触发一次该文件夹的只读刷新；仅在用户仍停留在此文件夹时更新列表
-          void mailClient
-            .syncFolder(accId, folderId)
-            .then(() => {
-              void refreshMetadata();
-              const cur = activeQueryRef.current;
-              if (cur.view === 'folder' && cur.folderId === folderId && cur.accountId === accId) {
-                void refreshMessages(cur);
-              }
-            })
-            .catch(() => {});
-        }}
+        onSelectView={handleSelectView}
+        onSelectAccount={handleSelectAccount}
+        onSelectFolder={handleSelectFolder}
         onSyncNow={() => void handleSyncAllOrActive()}
         onSearchQueryChange={handleSearchQueryChange}
         onRunSearch={(includeRemote) => void handleRunSearch(includeRemote)}
         onClearSearch={clearSearch}
-        onOpenCompose={() => {
-          setComposeCtx({
-            mode: 'compose',
-            draft: { accountId: activeAccountId !== 'all' ? activeAccountId : accounts[0]?.id || '' },
-          });
-          setComposeOpen(true);
-        }}
+        onOpenCompose={handlePaletteCompose}
         onOpenSettings={(sec = 'accounts') => {
           setSettingsSection(sec);
           setSettingsOpen(true);
@@ -3209,6 +3559,10 @@ export function App() {
               onOpenSnoozePicker={handleOpenSnoozePicker}
               onArchiveGroup={(ids) => void handleArchiveGroup(ids)}
               onComposeFollowUp={handleComposeFollowUp}
+              classificationRules={classificationRules}
+              onToggleVip={(msg) => void handleQuickVip(msg)}
+              onToggleFold={(msg, matchType) => void handleQuickFold(msg, matchType)}
+              onCorrectClassification={handleOpenClassificationCorrection}
               onNotify={showToast}
             />
           ) : (
@@ -3274,6 +3628,10 @@ export function App() {
             onBatchStar={(msgs, starred) => void handleBatchStar(msgs, starred)}
             onBatchArchiveLocal={(ids, archived) => void handleBatchArchiveLocal(ids, archived)}
             onPrintMessage={(msg) => void handlePrintMessage(msg)}
+            classificationRules={classificationRules}
+            onToggleVip={(msg) => void handleQuickVip(msg)}
+            onToggleFold={(msg, matchType) => void handleQuickFold(msg, matchType)}
+            onCorrectClassification={handleOpenClassificationCorrection}
             onToast={showToast}
           />
           )}
@@ -3379,12 +3737,25 @@ export function App() {
             onRevealAttachment={(att) => void handleRevealAttachment(att)}
             onSaveAttachmentAs={(att) => void handleSaveAttachmentAs(att)}
             onSearchSender={handleSearchSender}
+            classificationRules={classificationRules}
+            onToggleVip={(msg) => void handleQuickVip(msg)}
+            onToggleFold={(msg, matchType) => void handleQuickFold(msg, matchType)}
+            onCorrectClassification={handleOpenClassificationCorrection}
             onNotify={showToast}
           />
         </div>
         </>
         )}
       </main>
+
+      <ClassificationCorrectionDialog
+        target={correctionTarget}
+        saving={ruleSaving}
+        onClose={() => {
+          if (!ruleSaving) setCorrectionTarget(null);
+        }}
+        onSubmit={handleSubmitClassificationCorrection}
+      />
 
       {/* 账号、按需缓存与安全设置弹窗 */}
       <SettingsModal
@@ -3413,6 +3784,7 @@ export function App() {
           void refreshMessages();
         }}
         onSyncAccount={(accId) => void handleSyncSingleAccount(accId)}
+        onClassificationRulesChanged={() => void refreshAfterClassificationChange()}
         onAccountUpdated={(updated) => {
           setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
           if (updated.paused && activeAccountId === updated.id) {
@@ -3457,6 +3829,29 @@ export function App() {
           setSettingsSection('ai-roadmap');
           setSettingsOpen(true);
         }}
+      />
+
+      {/* ⌘K 全局命令面板：命令模式 + 结构化搜索 UI（RAG 问答留待 PR-S3-4 接入） */}
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        accounts={accounts}
+        folders={folders}
+        activeAccountId={activeAccountId}
+        activeView={activeView}
+        activeFolderId={activeFolderId}
+        syncing={syncing}
+        aiTriaging={aiTriaging}
+        onClose={closeCommandPalette}
+        onSelectAccount={handleSelectAccount}
+        onSelectView={handleSelectView}
+        onSelectFolder={handleSelectFolder}
+        onCompose={handlePaletteCompose}
+        onSync={() => void handleSyncAllOrActive()}
+        onOpenSettings={handlePaletteSettings}
+        onRunAITriage={() => void handleRunAITriage()}
+        onOpenMessage={handleOpenMessageFromPalette}
+        onOpenFullSearch={handleOpenFullSearch}
+        onSearchServerHistory={handleSearchServerHistory}
       />
 
       {/* 安全软删除二次确认弹窗（支持单封与批量） */}
@@ -3776,8 +4171,21 @@ export function App() {
             style={{ zIndex: Z_LAYER.toast }}
             className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2"
           >
-            <div className="glass-capsule pointer-events-auto rounded-full border border-black/[0.08] px-4 py-2 text-[12.5px] font-medium text-zinc-800">
-              {toast}
+            <div className="glass-capsule pointer-events-auto flex items-center gap-3 rounded-full border border-black/[0.08] px-4 py-2 text-[12.5px] font-medium text-zinc-800">
+              <span>{toast.text}</span>
+              {toast.actionLabel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = toast.onAction;
+                    setToast(null);
+                    action?.();
+                  }}
+                  className="shrink-0 rounded-full bg-zinc-900 px-2.5 py-0.5 text-[11.5px] font-medium text-white transition hover:bg-zinc-700"
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
             </div>
           </div>
         </Portal>

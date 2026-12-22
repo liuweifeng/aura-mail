@@ -40,7 +40,7 @@ export const SendQueueToast: React.FC<SendQueueToastProps> = ({
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 200);
     return () => window.clearInterval(timer);
-  }, [hasQueued, items]);
+  }, [hasQueued]);
 
   if (items.length === 0 && failures.length === 0) return null;
 
@@ -50,7 +50,7 @@ export const SendQueueToast: React.FC<SendQueueToastProps> = ({
     <Portal>
       <div
         style={{ zIndex: Z_LAYER.toast }}
-        className="pointer-events-none fixed bottom-16 left-1/2 z-[1400] flex w-[min(420px,calc(100vw-32px))] -translate-x-1/2 flex-col gap-2"
+        className="pointer-events-none fixed bottom-16 left-1/2 flex w-[min(420px,calc(100vw-32px))] -translate-x-1/2 flex-col gap-2"
       >
         {visible.map((item) => {
           const subject = formatSendQueueSubject(item.subject);
@@ -158,7 +158,7 @@ export const SendQueueToast: React.FC<SendQueueToastProps> = ({
                 type="button"
                 onClick={() => onDismissFailure(failure.queueId)}
                 aria-label="关闭发送失败提示"
-                className="rounded-md p-1 text-amber-600/80 transition hover:bg-amber-500/10 hover:text-amber-800"
+                className="rounded-md p-1 text-amber-600/80 transition hover:bg-amber-500/10 hover:text-amber-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/40"
               >
                 <X className="h-3.5 w-3.5" />
               </button>

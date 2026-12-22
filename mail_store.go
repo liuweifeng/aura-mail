@@ -260,8 +260,28 @@ CREATE TABLE IF NOT EXISTS message_ai_meta (
 	summary_model TEXT NOT NULL DEFAULT '',
 	decided_at INTEGER NOT NULL DEFAULT 0,
 	summarized_at INTEGER NOT NULL DEFAULT 0,
+	decision_source TEXT NOT NULL DEFAULT '',
+	matched_rule_id TEXT NOT NULL DEFAULT '',
 	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS classification_rules (
+	id TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL DEFAULT '',
+	match_type TEXT NOT NULL,
+	match_value TEXT NOT NULL,
+	action_category TEXT NOT NULL,
+	is_vip INTEGER NOT NULL DEFAULT 0,
+	priority_override TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE(account_id, match_type, match_value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_classification_rules_lookup
+	ON classification_rules(enabled, match_type, match_value);
 
 CREATE TABLE IF NOT EXISTS pending_status_writes (
 	message_id TEXT NOT NULL,
@@ -334,6 +354,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	}
 	if err := ensureTableColumn(s.db, "accounts", "mcp_accessible", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
+	}
+	if err := ensureTableColumn(s.db, "message_ai_meta", "decision_source", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "message_ai_meta", "matched_rule_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_message_ai_meta_decision_source ON message_ai_meta(decision_source)`); err != nil {
+		return fmt.Errorf("创建消息分类来源索引失败：%w", err)
 	}
 	if err := ensureTableColumn(s.db, "local_drafts", "source", "TEXT NOT NULL DEFAULT 'user'"); err != nil {
 		return err

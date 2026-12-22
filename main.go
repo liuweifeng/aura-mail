@@ -21,6 +21,43 @@ func emitMenuAction(win *mygo.Window, action string) {
 	_ = MenuAction.Broadcast(action)
 }
 
+type sendQueueQuitPrompt struct {
+	title        string
+	message      string
+	detail       string
+	confirmLabel string
+}
+
+// buildSendQueueQuitPrompt 组装退出时针对 queued / dispatching 延迟发送任务的确认文案。
+// canceledQueued 为已原子取消并保留草稿的未到期任务数，inFlight 为仍在发送通道中的任务数。
+func buildSendQueueQuitPrompt(canceledQueued, inFlight int) sendQueueQuitPrompt {
+	switch {
+	case canceledQueued > 0 && inFlight > 0:
+		return sendQueueQuitPrompt{
+			title:        "有邮件尚在撤销窗口内",
+			message:      fmt.Sprintf("有 %d 封邮件尚在撤销窗口内，已安全保留至草稿箱，不会在退出后发出；另有 %d 封邮件正在发送通道中", canceledQueued, inFlight),
+			detail:       "选择「退出应用」将中断在途发送并立即退出；选择「返回应用」可等待发送完成或继续编辑、重新发送草稿。",
+			confirmLabel: "退出应用",
+		}
+	case canceledQueued > 0:
+		return sendQueueQuitPrompt{
+			title:        "有邮件尚在撤销窗口内",
+			message:      fmt.Sprintf("有 %d 封邮件尚在撤销窗口内，已安全保留至草稿箱，不会在退出后发出", canceledQueued),
+			detail:       "选择「退出应用」立即退出；选择「返回应用」可继续编辑或重新发送草稿。",
+			confirmLabel: "退出应用",
+		}
+	case inFlight > 0:
+		return sendQueueQuitPrompt{
+			title:        "有邮件正在发送中",
+			message:      fmt.Sprintf("有 %d 封邮件正在发送通道中，此时退出可能中断发送并导致结果未知", inFlight),
+			detail:       "选择「返回应用」可等待发送完成后再退出；选择「仍然退出」将中断在途发送，草稿已保留。",
+			confirmLabel: "仍然退出",
+		}
+	default:
+		return sendQueueQuitPrompt{}
+	}
+}
+
 func buildAppMenu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{
@@ -137,6 +174,7 @@ func main() {
 
 	var mainWin atomic.Pointer[mygo.Window]
 	var quitting atomic.Bool
+	var quitPrompting atomic.Bool
 	bringMainWindowToFront := func() {
 		win := mainWin.Load()
 		if win == nil || win.IsDestroyed() {
@@ -152,7 +190,7 @@ func main() {
 	menuBar := newMenuBarController(mailService, &mainWin, bringMainWindowToFront)
 
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		// 退出保护：尚有处于撤销窗口内（queued）的延迟发送时，立即取消并保留草稿，绝不静默偷发。
+		// 退出保护：尚有处于撤销窗口内（queued）或发送通道中（dispatching）的邮件时先拦截并提示。
 		if e.SessionEnding {
 			mailService.CancelAllOnQuit()
 			quitting.Store(true)
@@ -163,25 +201,37 @@ func main() {
 			mailService.CancelAllOnQuit()
 			return
 		}
-		if !mailService.HasPendingQueuedSends() {
+		if quitPrompting.Load() {
+			// 确认框弹出期间重复按 ⌘Q：维持拦截，避免绕过确认直接退出。
+			e.PreventDefault()
+			return
+		}
+		queued, dispatching := mailService.pendingSendQueueCounts()
+		if queued == 0 && dispatching == 0 {
 			quitting.Store(true)
 			return
 		}
 		e.PreventDefault()
 		canceled := mailService.CancelAllOnQuit()
-		if canceled == 0 {
+		_, inFlight := mailService.pendingSendQueueCounts()
+		if canceled == 0 && inFlight == 0 {
 			quitting.Store(true)
 			mygo.App.Quit()
 			return
 		}
+		prompt := buildSendQueueQuitPrompt(canceled, inFlight)
+		if !quitPrompting.CompareAndSwap(false, true) {
+			return
+		}
 		// 对话框必须在 goroutine 中调用：OnBeforeQuit 运行在主线程，直接阻塞会卡住事件循环。
 		go func() {
+			defer quitPrompting.Store(false)
 			result, err := mygo.Dialog.Message(mygo.MessageOptions{
 				Type:               mygo.MessageWarning,
-				Title:              "有邮件尚在撤销窗口内",
-				Message:            fmt.Sprintf("有 %d 封邮件尚在撤销窗口内，已安全保留至草稿箱，不会在退出后发出", canceled),
-				Detail:             "选择「退出应用」立即退出；选择「返回应用」可继续编辑或重新发送草稿。",
-				Buttons:            []string{"退出应用", "返回应用"},
+				Title:              prompt.title,
+				Message:            prompt.message,
+				Detail:             prompt.detail,
+				Buttons:            []string{prompt.confirmLabel, "返回应用"},
 				DefaultButton:      1,
 				CancelButton:       1,
 				DestructiveButtons: []int{0},

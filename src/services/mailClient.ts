@@ -17,6 +17,7 @@ import {
   CacheStats,
   CancelSendResult,
   CategoryPreset,
+  ClassificationRule,
   ConfigureEASFallbackInput,
   ContactProfile,
   ContactSuggestion,
@@ -61,8 +62,11 @@ import {
   ReplyMailInput,
   RespondMeetingInput,
   SaveAIConfigInput,
+  SaveClassificationRuleInput,
+  SaveRuleResult,
   SearchRequest,
   SearchResult,
+  StructuredQuery,
   SendMailInput,
   SendQueueUpdatedPayload,
   SendSettings,
@@ -94,6 +98,7 @@ export type {
   CacheStats,
   CancelSendResult,
   CategoryPreset,
+  ClassificationRule,
   ConfigureEASFallbackInput,
   ContactProfile,
   ContactSuggestion,
@@ -136,8 +141,11 @@ export type {
   ReplyMailInput,
   RespondMeetingInput,
   SaveAIConfigInput,
+  SaveClassificationRuleInput,
+  SaveRuleResult,
   SearchRequest,
   SearchResult,
+  StructuredQuery,
   SendMailInput,
   SendQueueUpdatedPayload,
   SendSettings,
@@ -433,6 +441,14 @@ export const mailClient = {
     return MailService.searchMessages(req);
   },
 
+  /** 解析结构化搜索语法为轻提示芯片与温和警示（Go 单源解析器，纯本地零 Token）。 */
+  async parseSearchQuery(raw: string): Promise<StructuredQuery> {
+    if (!isMyGo()) {
+      return { raw: raw.trim() };
+    }
+    return MailService.parseSearchQuery(raw);
+  },
+
   async toggleLocalStar(messageId: string): Promise<boolean> {
     if (!isMyGo()) return false;
     return MailService.toggleLocalStar(messageId);
@@ -498,6 +514,31 @@ export const mailClient = {
   ): Promise<Record<string, MessageAIMeta>> {
     if (!isMyGo()) return {};
     return MailService.analyzeMessagesSystemOne(accountId, messageIds, force);
+  },
+
+  async listClassificationRules(accountId = 'all'): Promise<ClassificationRule[]> {
+    if (!isMyGo()) return [];
+    return MailService.listClassificationRules(accountId);
+  },
+
+  async saveClassificationRule(input: SaveClassificationRuleInput): Promise<SaveRuleResult> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中管理分类规则');
+    return MailService.saveClassificationRule(input);
+  },
+
+  async deleteClassificationRule(ruleId: string, restoreMetas: MessageAIMeta[] = []): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.deleteClassificationRule(ruleId, restoreMetas);
+  },
+
+  async toggleClassificationRule(ruleId: string, enabled: boolean): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.toggleClassificationRule(ruleId, enabled);
+  },
+
+  async reapplyClassificationRules(accountId = 'all'): Promise<number> {
+    if (!isMyGo()) return 0;
+    return MailService.reapplyClassificationRules(accountId);
   },
 
   async summarizeMessageWithAI(messageId: string, force = false): Promise<MessageAIMeta> {

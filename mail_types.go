@@ -205,7 +205,7 @@ type EnqueueSendInput struct {
 	ForwardMailInput  *ForwardMailInput       `json:"forwardMailInput,omitempty"`
 	Attachments       []OutgoingAttachment    `json:"attachments,omitempty"`       // 撤销恢复用本地附件元信息
 	InlineAttachments []InlineAttachmentInput `json:"inlineAttachments,omitempty"` // 撤销恢复用内联图元信息
-	DraftBody         string                  `json:"draftBody,omitempty"`         // 撤销恢复用的原始编辑区正文（不改变实际发信 HTML）
+	DraftBody         *string                 `json:"draftBody,omitempty"`         // 撤销恢复用的原始编辑区正文（指向空串表示显式空正文，nil 才回落到载荷正文）
 }
 
 // PendingSendItem 是延迟发送队列的后端完整条目（含原始载荷，仅保存在本机内存，不落盘自动续发）。

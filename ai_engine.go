@@ -183,6 +183,10 @@ type MessageAIMeta struct {
 	SummaryModel    string             `json:"summaryModel,omitempty"`
 	DecidedAt       int64              `json:"decidedAt,omitempty"`
 	SummarizedAt    int64              `json:"summarizedAt,omitempty"`
+	// DecisionSource 标记分类判定来源：rule_override | rule_vip | rule_sender | rule_domain | builtin_rule | ai | ''。
+	DecisionSource string `json:"decisionSource,omitempty"`
+	// MatchedRuleID 记录命中的本地确定性规则 ID（仅 rule_* 来源时非空）。
+	MatchedRuleID string `json:"matchedRuleId,omitempty"`
 }
 
 func defaultAIConfig() AIConfig {
