@@ -11,6 +11,7 @@ import { FLOATING_HOST_ID, Portal, Z_LAYER } from './components/FloatingLayer';
 import { useCommandHints } from './hooks/useCommandHints';
 import { isRemoteImagesAllowedForMessage, loadRemoteImageSettings } from './services/remoteImages';
 import { loadTypographySettings } from './services/typography';
+import { shouldHandleGlobalEscape } from './services/escapeKey';
 import { buildPrintableMailHtml, printMailDetail } from './utils/mailReaderTools';
 import { useListPaneWidth } from './hooks/useListPaneWidth';
 import { useUpdater } from './hooks/useUpdater';
@@ -2662,6 +2663,8 @@ export function App() {
         }
       }
       if (e.key === 'Escape') {
+        // 已被最上层提示（如发信防呆确认浮层）消费的 Esc 不再关闭下层界面
+        if (!shouldHandleGlobalEscape(e)) return;
         if (pendingDeleteMsgs.length > 0) setPendingDeleteMsgs([]);
         else if (pendingDeleteFolder) setPendingDeleteFolder(null);
         else if (folderDialog) setFolderDialog(null);
