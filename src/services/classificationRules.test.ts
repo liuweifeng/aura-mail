@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ClassificationRule, MessageSummary } from './mailClient.ts';
 import {
+  aiIntentBadgeClass,
   aiClassificationTitle,
   buildClassificationRuleInput,
   correctionScopeAvailable,
@@ -16,6 +17,7 @@ import {
   ruleKindLabel,
   ruleMatchLabel,
   ruleScopeLabel,
+  ruleToSaveInput,
   senderDomainOf,
 } from './classificationRules.ts';
 
@@ -131,6 +133,10 @@ test('规则优先级：单封 > 账号发件人 > 全局发件人 > 账号域�
 test('规则标签与作用域文案清晰可读', () => {
   assert.equal(ruleKind(rule({ isVip: true })), 'vip');
   assert.equal(ruleKind(rule({ actionCategory: 'system' })), 'fold');
+  assert.equal(
+    ruleKind(rule({ matchType: 'message_override', actionCategory: 'system' })),
+    'override'
+  );
   assert.equal(ruleKind(rule({ actionCategory: 'cc' })), 'override');
   assert.equal(ruleKindLabel(rule({ isVip: true })), 'VIP');
   assert.equal(ruleKindLabel(rule({ actionCategory: 'system' })), '折叠');
@@ -144,6 +150,17 @@ test('规则标签与作用域文案清晰可读', () => {
   assert.equal(ruleScopeLabel(rule({ accountId: '' })), '全部账号');
   assert.equal(ruleScopeLabel(rule({ accountId: 'acc-1' })), '仅当前账号');
   assert.equal(ruleScopeLabel(rule({ accountId: 'acc-1' }), '公司邮箱'), '仅 公司邮箱');
+  assert.deepEqual(ruleToSaveInput(rule({ id: 'r-9', isVip: true })), {
+    id: 'r-9',
+    accountId: 'acc-1',
+    matchType: 'sender_email',
+    matchValue: 'boss@partner.example',
+    actionCategory: 'action',
+    isVip: true,
+    priorityOverride: '',
+    enabled: true,
+    note: '',
+  });
 });
 
 test('VIP / 折叠状态与 AI 标签 Tooltip 透明展示本地规则', () => {
@@ -173,6 +190,27 @@ test('VIP / 折叠状态与 AI 标签 Tooltip 透明展示本地规则', () => {
   assert.equal(
     aiClassificationTitle({ messageId: 'm-1', intentLabel: '待答复', confidence: 88, decisionSource: 'ai' }),
     'AI 智能分类（置信度 88%）'
+  );
+  // 徽标语义色统一口径：VIP/系统待办琥珀、高优待办玫瑰、普通待办蓝、折叠中性。
+  assert.match(
+    aiIntentBadgeClass({ messageId: 'm-1', intentLabel: 'VIP 必看', category: 'action', priority: 'high', decisionSource: 'rule_vip' }),
+    /amber/
+  );
+  assert.match(
+    aiIntentBadgeClass({ messageId: 'm-1', intentLabel: '系统待办', category: 'action', priority: 'low' }),
+    /amber/
+  );
+  assert.match(
+    aiIntentBadgeClass({ messageId: 'm-1', intentLabel: '待答复', category: 'action', priority: 'high' }),
+    /rose/
+  );
+  assert.match(
+    aiIntentBadgeClass({ messageId: 'm-1', intentLabel: '待答复', category: 'action', priority: 'medium' }),
+    /blue/
+  );
+  assert.match(
+    aiIntentBadgeClass({ messageId: 'm-1', intentLabel: '已折叠通知', category: 'system', priority: 'low', decisionSource: 'rule_sender' }),
+    /zinc/
   );
 });
 

@@ -352,6 +352,7 @@ func evaluateBuiltinDeterministicRule(msg MessageSummary, acc Account, existing 
 		Priority:       "low",
 		Confidence:     confidence,
 		Reason:         reason,
+		SensitiveHR:    existing.SensitiveHR,
 		DecisionModel:  "rule",
 		DecidedAt:      now,
 		DecisionSource: DecisionSourceBuiltinRule,
@@ -475,9 +476,10 @@ func ruleCandidateSummaryQuery(q sqlQuerier, rule ClassificationRule) ([]Message
 		args = append(args, rule.MatchValue)
 	}
 	query := `
-SELECT m.id, m.account_id, m.sender_email
+SELECT m.id, m.account_id, m.sender_email, a.email, a.display_name
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
+JOIN accounts a ON a.id = m.account_id
 WHERE ` + strings.Join(conditions, " AND ")
 	rows, err := q.Query(query, args...)
 	if err != nil {
@@ -487,8 +489,12 @@ WHERE ` + strings.Join(conditions, " AND ")
 	out := make([]MessageSummary, 0)
 	for rows.Next() {
 		var msg MessageSummary
-		if err := rows.Scan(&msg.ID, &msg.AccountID, &msg.SenderEmail); err != nil {
+		var accountEmail, accountName string
+		if err := rows.Scan(&msg.ID, &msg.AccountID, &msg.SenderEmail, &accountEmail, &accountName); err != nil {
 			return nil, err
+		}
+		if detectRecipientRole(accountEmail, accountName, msg) == "sent_by_me" {
+			continue
 		}
 		if classificationRuleMatchesMessage(rule, msg) {
 			out = append(out, msg)
@@ -510,9 +516,10 @@ func allReapplyCandidateSummariesQuery(q sqlQuerier, accountID string) ([]Messag
 		args = append(args, accountID)
 	}
 	rows, err := q.Query(`
-SELECT m.id, m.account_id, m.sender_email
+SELECT m.id, m.account_id, m.sender_email, a.email, a.display_name
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
+JOIN accounts a ON a.id = m.account_id
 WHERE `+strings.Join(conditions, " AND "), args...)
 	if err != nil {
 		return nil, err
@@ -521,12 +528,75 @@ WHERE `+strings.Join(conditions, " AND "), args...)
 	out := make([]MessageSummary, 0)
 	for rows.Next() {
 		var msg MessageSummary
-		if err := rows.Scan(&msg.ID, &msg.AccountID, &msg.SenderEmail); err != nil {
+		var accountEmail, accountName string
+		if err := rows.Scan(&msg.ID, &msg.AccountID, &msg.SenderEmail, &accountEmail, &accountName); err != nil {
 			return nil, err
+		}
+		if detectRecipientRole(accountEmail, accountName, msg) == "sent_by_me" {
+			continue
 		}
 		out = append(out, msg)
 	}
 	return out, rows.Err()
+}
+
+func loadRuleMessageByIDQuery(q sqlQuerier, id string) (MessageSummary, string, string, bool, error) {
+	row := q.QueryRow(`
+SELECT m.id, m.account_id, m.sender_email, a.email, a.display_name
+FROM messages m
+JOIN accounts a ON a.id = m.account_id
+WHERE m.id = ?`, id)
+	var msg MessageSummary
+	var accountEmail, accountName string
+	if err := row.Scan(&msg.ID, &msg.AccountID, &msg.SenderEmail, &accountEmail, &accountName); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MessageSummary{}, "", "", false, nil
+		}
+		return MessageSummary{}, "", "", false, err
+	}
+	return msg, accountEmail, accountName, true, nil
+}
+
+func applyFallbackRulesForMessageIDsTx(tx *sql.Tx, ids []string, now int64) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	allRules, err := listClassificationRulesQuery(tx, "")
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		msg, accountEmail, accountName, ok, err := loadRuleMessageByIDQuery(tx, id)
+		if err != nil {
+			return err
+		}
+		if !ok || detectRecipientRole(accountEmail, accountName, msg) == "sent_by_me" {
+			continue
+		}
+		if winner, ok := matchClassificationRule(allRules, msg); ok {
+			if err := upsertMessageAIMetaExec(tx, buildRuleAIMeta(msg, winner, now)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func metaMessageIDsByMatchedRuleQuery(q sqlQuerier, ruleID string) ([]string, error) {
+	rows, err := q.Query(`SELECT message_id FROM message_ai_meta WHERE matched_rule_id = ?`, ruleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // clearRuleDecisionMetaExec 清除规则判定字段（保留单封摘要与 sensitive_hr）。
@@ -636,6 +706,9 @@ func (s *MailStore) SaveClassificationRuleRecord(input SaveClassificationRuleInp
 		if err != nil {
 			return SaveRuleResult{}, err
 		}
+	}
+	if byKey != nil && byID != nil && byKey.ID != byID.ID {
+		return SaveRuleResult{}, fmt.Errorf("规则键冲突：已存在同作用域同匹配条件的规则 %s", byKey.ID)
 	}
 	previous := byKey
 	if previous == nil {
@@ -781,8 +854,18 @@ func (s *MailStore) DeleteClassificationRuleRecord(ruleID string, restoreMetas [
 				return err
 			}
 		}
-	} else if err := clearRuleDecisionMetaExec(tx, "matched_rule_id = ?", ruleID); err != nil {
-		return err
+	} else {
+		affected, err := metaMessageIDsByMatchedRuleQuery(tx, ruleID)
+		if err != nil {
+			return err
+		}
+		if err := clearRuleDecisionMetaExec(tx, "matched_rule_id = ?", ruleID); err != nil {
+			return err
+		}
+		// 删除高优先级规则后即时回落到仍启用的次优先级规则（如域名折叠），避免邮件暂时变回未分类。
+		if err := applyFallbackRulesForMessageIDsTx(tx, affected, time.Now().UnixMilli()); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -815,57 +898,15 @@ func (s *MailStore) ToggleClassificationRuleRecord(ruleID string, enabled bool) 
 	existing.UpdatedAt = now
 
 	if !enabled {
-		rows, err := tx.Query(`SELECT message_id FROM message_ai_meta WHERE matched_rule_id = ?`, ruleID)
+		affected, err := metaMessageIDsByMatchedRuleQuery(tx, ruleID)
 		if err != nil {
 			return err
 		}
-		var affected []string
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			affected = append(affected, id)
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		_ = rows.Close()
 		if err := clearRuleDecisionMetaExec(tx, "matched_rule_id = ?", ruleID); err != nil {
 			return err
 		}
-		allRules, err := listClassificationRulesQuery(tx, "")
-		if err != nil {
+		if err := applyFallbackRulesForMessageIDsTx(tx, affected, now); err != nil {
 			return err
-		}
-		for _, id := range affected {
-			rows2, err := tx.Query(`SELECT m.id, m.account_id, m.sender_email FROM messages m WHERE m.id = ?`, id)
-			if err != nil {
-				return err
-			}
-			var msg MessageSummary
-			has := rows2.Next()
-			if has {
-				if err := rows2.Scan(&msg.ID, &msg.AccountID, &msg.SenderEmail); err != nil {
-					_ = rows2.Close()
-					return err
-				}
-			}
-			if err := rows2.Err(); err != nil {
-				_ = rows2.Close()
-				return err
-			}
-			_ = rows2.Close()
-			if !has {
-				continue
-			}
-			if winner, ok := matchClassificationRule(allRules, msg); ok {
-				if err := upsertMessageAIMetaExec(tx, buildRuleAIMeta(msg, winner, now)); err != nil {
-					return err
-				}
-			}
 		}
 	} else {
 		allRules, err := listClassificationRulesQuery(tx, "")

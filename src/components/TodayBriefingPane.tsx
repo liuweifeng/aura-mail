@@ -28,6 +28,7 @@ import {
   WaitingFollowUpItem,
 } from '../services/mailClient';
 import {
+  aiIntentBadgeClass,
   aiClassificationTitle,
   correctionScopeAvailable,
   isFoldActiveForMessage,
@@ -303,13 +304,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     {msg.ai?.intentLabel && (
                       <span
                         title={aiClassificationTitle(msg.ai, msg.ai.confidence)}
-                        className={`shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
-                          msg.ai.intentLabel === '系统待办'
-                            ? 'bg-amber-500/12 text-amber-700'
-                            : msg.ai.priority === 'high'
-                              ? 'bg-rose-500/12 text-rose-700'
-                              : 'bg-blue-500/12 text-blue-700'
-                        }`}
+                        className={`shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${aiIntentBadgeClass(msg.ai)}`}
                       >
                         {msg.ai.intentLabel}
                       </span>
@@ -321,7 +316,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     </span>
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100"
+                      className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
                     >
                       {onToggleVip && (
                         <button

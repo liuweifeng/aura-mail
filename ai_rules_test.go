@@ -394,6 +394,147 @@ func TestUpsertMessageAIMetaProtectionAgainstAIAndBuiltinOverwrite(t *testing.T)
 	}
 }
 
+func TestBuiltinRuleNeverClearsSensitiveHR(t *testing.T) {
+	fx := newRuleFixture(t)
+	sent := Folder{ID: folderLocalID(fx.acc.ID, "sent"), AccountID: fx.acc.ID, RemoteID: "sent", DisplayName: "已发送", FolderType: "sent"}
+	if err := fx.store.UpsertFolders([]Folder{sent}); err != nil {
+		t.Fatalf("写入已发送文件夹失败：%v", err)
+	}
+	msg := MessageSummary{
+		ID: "m-builtin-sensitive", AccountID: fx.acc.ID, FolderID: sent.ID, RemoteID: "m-builtin-sensitive",
+		Subject: "季度工作周报与人员调整", SenderName: "我", SenderEmail: fx.acc.Email,
+		To: []EmailAddress{{Name: "同事", Email: "peer@partner.example"}}, ReceivedAt: time.Now().UnixMilli(),
+	}
+	if err := fx.store.UpsertMessageSummaries([]MessageSummary{msg}); err != nil {
+		t.Fatalf("写入已发送邮件失败：%v", err)
+	}
+	now := time.Now().UnixMilli()
+	if err := fx.store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID: msg.ID, Category: "action", IntentLabel: "待答复", Priority: "medium",
+		DecidedAt: now, DecisionSource: DecisionSourceAI, SensitiveHR: true,
+	}); err != nil {
+		t.Fatalf("写入 AI 敏感元数据失败：%v", err)
+	}
+
+	// 直接写入 builtin_rule 不得抹掉已有 sensitive_hr 标记。
+	if err := fx.store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID: msg.ID, Category: "fyi_sent", IntentLabel: "已发出", Priority: "low",
+		DecisionModel: "rule", DecidedAt: now + 1, DecisionSource: DecisionSourceBuiltinRule,
+		SensitiveHR: false,
+	}); err != nil {
+		t.Fatalf("写入内置规则元数据失败：%v", err)
+	}
+	meta := mustRuleMeta(t, fx.store, msg.ID)
+	if !meta.SensitiveHR || meta.DecisionSource != DecisionSourceBuiltinRule {
+		t.Fatalf("builtin_rule 写入不得清零 sensitive_hr：%+v", meta)
+	}
+
+	// force=true 重算 sent_by_me / 周期汇报内置规则时同样保留 sensitive_hr。
+	if _, err := fx.svc.AnalyzeMessagesSystemOne(context.Background(), fx.acc.ID, []string{msg.ID}, true); err != nil {
+		t.Fatalf("强制重算内置规则失败：%v", err)
+	}
+	meta = mustRuleMeta(t, fx.store, msg.ID)
+	if !meta.SensitiveHR || meta.DecisionSource != DecisionSourceBuiltinRule || meta.IntentLabel != "周期汇报" {
+		t.Fatalf("force 重算 builtin_rule 后 sensitive_hr 或分类异常：%+v", meta)
+	}
+
+	// evaluateSentExpectsReply 的周期汇报本地兜底分支同样不得清零 sensitive_hr。
+	if err := fx.store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID: msg.ID, Category: "action", IntentLabel: "待答复", Priority: "medium",
+		DecidedAt: now + 2, DecisionSource: DecisionSourceAI, SensitiveHR: true,
+	}); err != nil {
+		t.Fatalf("重置 AI 元数据失败：%v", err)
+	}
+	if expects := fx.svc.evaluateSentExpectsReply(context.Background(), fx.store, AIConfig{}, "", msg); expects {
+		t.Fatal("周期汇报不应期待对方回复")
+	}
+	meta = mustRuleMeta(t, fx.store, msg.ID)
+	if !meta.SensitiveHR || meta.IntentLabel != "周期汇报" || meta.DecisionSource != DecisionSourceBuiltinRule {
+		t.Fatalf("evaluateSentExpectsReply 内置规则分支不得清零 sensitive_hr：%+v", meta)
+	}
+}
+
+func TestDeleteHighPriorityRuleFallsBackToNextEnabledRule(t *testing.T) {
+	fx := newRuleFixture(t)
+	msg := fx.addInboxMessage(t, "m-fallback", "boss@partner.example", "删除高优规则回退")
+	domainFold := fx.saveRule(t, SaveClassificationRuleInput{
+		AccountID: "", MatchType: ClassificationMatchSenderDomain, MatchValue: "partner.example",
+		ActionCategory: ClassificationActionSystem,
+	})
+	vip := fx.saveRule(t, SaveClassificationRuleInput{
+		AccountID: fx.acc.ID, MatchType: ClassificationMatchSenderEmail, MatchValue: "boss@partner.example",
+		ActionCategory: ClassificationActionAction, IsVIP: true,
+	})
+	if meta := mustRuleMeta(t, fx.store, msg.ID); meta.DecisionSource != DecisionSourceRuleVIP || meta.MatchedRuleID != vip.Rule.ID {
+		t.Fatalf("VIP 规则应覆盖域名折叠规则：%+v", meta)
+	}
+	if err := fx.svc.DeleteClassificationRule(vip.Rule.ID, nil); err != nil {
+		t.Fatalf("删除高优规则失败：%v", err)
+	}
+	meta := mustRuleMeta(t, fx.store, msg.ID)
+	if meta.DecisionSource != DecisionSourceRuleDomain || meta.MatchedRuleID != domainFold.Rule.ID ||
+		meta.Category != "system" || meta.IntentLabel != "已折叠通知" {
+		t.Fatalf("删除高优规则后应即时回落到次优先级域名折叠规则：%+v", meta)
+	}
+}
+
+func TestUserRulesSkipSentByMeOutsideSentFolder(t *testing.T) {
+	fx := newRuleFixture(t)
+	// 收件箱中发件人等于本账号邮箱（自己发给自己的备份邮件）应视为 sent_by_me，跳过用户规则。
+	msg := fx.addInboxMessage(t, "m-self-inbox", fx.acc.Email, "自己发出的备份邮件")
+	res := fx.saveRule(t, SaveClassificationRuleInput{
+		AccountID: fx.acc.ID, MatchType: ClassificationMatchSenderEmail, MatchValue: fx.acc.Email,
+		ActionCategory: ClassificationActionAction, IsVIP: true,
+	})
+	if res.AffectedCount != 0 {
+		t.Fatalf("sent_by_me 邮件不应被发件人 VIP 规则命中：%+v", res)
+	}
+	domainRes := fx.saveRule(t, SaveClassificationRuleInput{
+		AccountID: "", MatchType: ClassificationMatchSenderDomain, MatchValue: "example.com",
+		ActionCategory: ClassificationActionSystem,
+	})
+	if domainRes.AffectedCount != 0 {
+		t.Fatalf("sent_by_me 邮件不应被域名规则命中：%+v", domainRes)
+	}
+	if meta, ok, _ := fx.store.GetMessageAIMeta(msg.ID); ok && meta.MatchedRuleID != "" {
+		t.Fatalf("sent_by_me 邮件不应写入任何规则判定：%+v", meta)
+	}
+	count, err := fx.svc.ReapplyClassificationRules(fx.acc.ID)
+	if err != nil || count != 0 {
+		t.Fatalf("按规则重整同样应跳过 sent_by_me：count=%d err=%v", count, err)
+	}
+}
+
+func TestSaveRuleIDKeyConflictRejected(t *testing.T) {
+	fx := newRuleFixture(t)
+	r1 := fx.saveRule(t, SaveClassificationRuleInput{
+		AccountID: fx.acc.ID, MatchType: ClassificationMatchSenderEmail, MatchValue: "boss@partner.example",
+		ActionCategory: ClassificationActionAction,
+	})
+	r2 := fx.saveRule(t, SaveClassificationRuleInput{
+		AccountID: fx.acc.ID, MatchType: ClassificationMatchSenderEmail, MatchValue: "peer@partner.example",
+		ActionCategory: ClassificationActionCC,
+	})
+	_, err := fx.store.SaveClassificationRuleRecord(SaveClassificationRuleInput{
+		ID: r1.Rule.ID, AccountID: fx.acc.ID, MatchType: ClassificationMatchSenderEmail,
+		MatchValue: "peer@partner.example", ActionCategory: ClassificationActionSystem,
+	})
+	if err == nil || !strings.Contains(err.Error(), "冲突") {
+		t.Fatalf("传 id 改键撞上已有规则键时应返回冲突错误，实际：%v", err)
+	}
+	rules, listErr := fx.svc.ListClassificationRules(fx.acc.ID)
+	if listErr != nil || len(rules) != 2 {
+		t.Fatalf("冲突不得写入或产生孤儿规则：len=%d err=%v", len(rules), listErr)
+	}
+	byID := map[string]ClassificationRule{}
+	for _, rule := range rules {
+		byID[rule.ID] = rule
+	}
+	if byID[r1.Rule.ID].MatchValue != "boss@partner.example" || byID[r2.Rule.ID].MatchValue != "peer@partner.example" {
+		t.Fatalf("冲突后原规则不得被改写：%+v", byID)
+	}
+}
+
 func TestAnalyzeMessagesSystemOneForcePreservesRulesAndSkipsHTTP(t *testing.T) {
 	var requests atomic.Int64
 	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

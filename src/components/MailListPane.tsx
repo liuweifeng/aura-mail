@@ -42,6 +42,7 @@ import {
   SearchResult,
 } from '../services/mailClient';
 import {
+  aiIntentBadgeClass,
   aiClassificationTitle,
   correctionScopeAvailable,
   isFoldActiveForMessage,
@@ -522,15 +523,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               {msg.ai?.intentLabel && (
                 <span
                   title={aiClassificationTitle(msg.ai, msg.ai.confidence)}
-                  className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
-                    msg.ai.intentLabel === '系统待办'
-                      ? 'bg-amber-500/12 text-amber-700'
-                      : msg.ai.category === 'action' && msg.ai.priority === 'high'
-                        ? 'bg-rose-500/12 text-rose-700'
-                        : msg.ai.category === 'action'
-                          ? 'bg-blue-500/12 text-blue-700'
-                          : 'bg-black/[0.045] text-zinc-500'
-                  }`}
+                  className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${aiIntentBadgeClass(msg.ai)}`}
                 >
                   <Sparkles className="h-2.5 w-2.5 shrink-0" />
                   <span>{msg.ai.intentLabel}</span>

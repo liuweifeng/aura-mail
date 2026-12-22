@@ -73,6 +73,7 @@ export function domainMatchesRule(mailDomain?: string | null, ruleDomain?: strin
 
 export function ruleKind(rule: ClassificationRule): ClassificationRuleKind {
   if (rule.isVip) return 'vip';
+  if (rule.matchType === 'message_override') return 'override';
   if (rule.actionCategory === 'system') return 'fold';
   return 'override';
 }
@@ -189,6 +190,19 @@ export function isLocalRuleDecision(ai?: MessageAIMeta | null): boolean {
     ai &&
       (ai.decisionSource?.startsWith('rule_') || ai.decisionSource === 'builtin_rule')
   );
+}
+
+/** AI / 本地规则意图徽标统一语义色：VIP 琥珀、系统待办琥珀、高优待办玫瑰、普通待办蓝、折叠中性。 */
+export function aiIntentBadgeClass(ai?: MessageAIMeta | null): string {
+  if (!ai) return 'bg-black/[0.045] text-zinc-500';
+  const label = ai.intentLabel || '';
+  if (ai.decisionSource === 'rule_vip' || label === 'VIP 必看') {
+    return 'bg-amber-500/12 text-amber-800';
+  }
+  if (label === '系统待办') return 'bg-amber-500/12 text-amber-700';
+  if (ai.category === 'action' && ai.priority === 'high') return 'bg-rose-500/12 text-rose-700';
+  if (ai.category === 'action') return 'bg-blue-500/12 text-blue-700';
+  return 'bg-black/[0.045] text-zinc-500';
 }
 
 /** AI 标签 Tooltip / 原因区统一文案，规则命中时明确展示本地规则来源。 */

@@ -65,6 +65,7 @@ import {
   MessageSummary,
 } from '../services/mailClient';
 import {
+  aiIntentBadgeClass,
   aiClassificationTitle,
   correctionScopeAvailable,
   isFoldActiveForMessage,
@@ -2061,11 +2062,7 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                     {ai.intentLabel && (
                       <span
                         title={aiClassificationTitle(ai)}
-                        className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
-                          ai.decisionSource?.startsWith('rule_')
-                            ? 'bg-amber-500/12 text-amber-800'
-                            : 'bg-indigo-500/10 text-indigo-700'
-                        }`}
+                        className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${aiIntentBadgeClass(ai)}`}
                       >
                         {ai.intentLabel}
                       </span>

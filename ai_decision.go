@@ -420,7 +420,9 @@ func isPeriodicReportSubject(subject string) bool {
 
 // evaluateSentExpectsReply 使用 System 1 判断一封已发邮件是否真的在等待对方回复（周报/汇报返回 false）。
 func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailStore, cfg AIConfig, decisionKey string, msg MessageSummary) bool {
+	existingMeta := MessageAIMeta{}
 	if existing, ok, err := store.GetMessageAIMeta(msg.ID); err == nil && ok && existing.DecidedAt > 0 {
+		existingMeta = existing
 		if existing.Category == "waiting" {
 			return true
 		}
@@ -437,6 +439,7 @@ func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailS
 			Priority:       "low",
 			Confidence:     95,
 			Reason:         "汇报/纪要类邮件，通常无需对方回复",
+			SensitiveHR:    existingMeta.SensitiveHR,
 			DecisionModel:  "rule",
 			DecidedAt:      time.Now().UnixMilli(),
 			DecisionSource: DecisionSourceBuiltinRule,
@@ -600,14 +603,17 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 				continue
 			}
 		}
-		if rule, ok := matchClassificationRule(rules, m); ok {
-			meta := buildRuleAIMeta(m, rule, now)
-			_ = store.UpsertMessageAIMeta(meta)
-			results[m.ID] = meta
-			continue
+		acc := accountMap[m.AccountID]
+		if detectRecipientRole(acc.Email, acc.DisplayName, m) != "sent_by_me" {
+			if rule, ok := matchClassificationRule(rules, m); ok {
+				meta := buildRuleAIMeta(m, rule, now)
+				_ = store.UpsertMessageAIMeta(meta)
+				results[m.ID] = meta
+				continue
+			}
 		}
 		existingMeta := existingMap[m.ID]
-		if builtinMeta, ok := evaluateBuiltinDeterministicRule(m, accountMap[m.AccountID], existingMeta, now); ok {
+		if builtinMeta, ok := evaluateBuiltinDeterministicRule(m, acc, existingMeta, now); ok {
 			_ = store.UpsertMessageAIMeta(builtinMeta)
 			results[m.ID] = builtinMeta
 			continue
@@ -881,13 +887,16 @@ func (s *MailService) applyDeterministicRulesToRecentInbox(accountID string) (in
 		if ex, ok := existingMap[m.ID]; ok && ex.DecidedAt > 0 {
 			continue
 		}
-		if rule, ok := matchClassificationRule(rules, m); ok {
-			if err := store.UpsertMessageAIMeta(buildRuleAIMeta(m, rule, now)); err == nil {
-				applied++
+		acc := accountMap[m.AccountID]
+		if detectRecipientRole(acc.Email, acc.DisplayName, m) != "sent_by_me" {
+			if rule, ok := matchClassificationRule(rules, m); ok {
+				if err := store.UpsertMessageAIMeta(buildRuleAIMeta(m, rule, now)); err == nil {
+					applied++
+				}
+				continue
 			}
-			continue
 		}
-		if builtinMeta, ok := evaluateBuiltinDeterministicRule(m, accountMap[m.AccountID], existingMap[m.ID], now); ok {
+		if builtinMeta, ok := evaluateBuiltinDeterministicRule(m, acc, existingMap[m.ID], now); ok {
 			if err := store.UpsertMessageAIMeta(builtinMeta); err == nil {
 				applied++
 			}

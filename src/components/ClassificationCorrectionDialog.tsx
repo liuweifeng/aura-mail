@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Loader2, Sparkles, X } from 'lucide-react';
 import type { MessageSummary } from '../services/mailClient';
 import type { CorrectionAccountScope, ClassificationScope } from '../services/classificationRules';
@@ -35,12 +35,26 @@ export const ClassificationCorrectionDialog: React.FC<ClassificationCorrectionDi
   const [actionCategory, setActionCategory] = useState('action');
   const [scope, setScope] = useState<ClassificationScope>('message');
   const [accountScope, setAccountScope] = useState<CorrectionAccountScope>('account');
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const firstControlRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     if (!target) return;
     setActionCategory('action');
     setScope('message');
     setAccountScope('account');
+    previouslyFocusedRef.current = document.activeElement as HTMLElement | null;
+    const timer = window.setTimeout(() => {
+      firstControlRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      const previous = previouslyFocusedRef.current;
+      if (previous && document.contains(previous) && typeof previous.focus === 'function') {
+        previous.focus({ preventScroll: true });
+      }
+      previouslyFocusedRef.current = null;
+    };
   }, [target?.id]);
 
   useEffect(() => {
@@ -82,6 +96,16 @@ export const ClassificationCorrectionDialog: React.FC<ClassificationCorrectionDi
           role="dialog"
           aria-modal="true"
           aria-label="修正分类"
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter' || saving) return;
+            const tag = (e.target as HTMLElement | null)?.tagName;
+            const modifierSubmit = e.metaKey || e.ctrlKey;
+            const plainSubmit = tag !== 'BUTTON' && tag !== 'SELECT' && tag !== 'INPUT' && tag !== 'TEXTAREA';
+            if (modifierSubmit || plainSubmit) {
+              e.preventDefault();
+              submit();
+            }
+          }}
           className="glass-capsule w-full max-w-[460px] rounded-2xl border border-black/[0.08] bg-white/95 p-5 shadow-[0_20px_60px_rgba(15,23,42,0.22)]"
         >
           <div className="flex items-start justify-between gap-3">
@@ -111,11 +135,12 @@ export const ClassificationCorrectionDialog: React.FC<ClassificationCorrectionDi
           <div className="mt-4">
             <div className="mb-1.5 text-[11px] font-semibold text-zinc-500">目标分类</div>
             <div className="grid grid-cols-3 gap-2">
-              {CORRECTION_TARGETS.map((item) => {
+              {CORRECTION_TARGETS.map((item, index) => {
                 const active = actionCategory === item.value;
                 return (
                   <button
                     key={item.value}
+                    ref={index === 0 ? firstControlRef : undefined}
                     type="button"
                     onClick={() => setActionCategory(item.value)}
                     className={`rounded-xl border px-2.5 py-2 text-[12px] font-medium transition ${

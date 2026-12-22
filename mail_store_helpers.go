@@ -1479,7 +1479,7 @@ ON CONFLICT(message_id) DO UPDATE SET
 		WHEN message_ai_meta.decision_source LIKE 'rule_%' THEN message_ai_meta.reason
 		WHEN excluded.reason != '' THEN excluded.reason ELSE message_ai_meta.reason END,
 	sensitive_hr = CASE
-		WHEN excluded.decided_at > 0 AND excluded.decision_source NOT LIKE 'rule_%' THEN excluded.sensitive_hr
+		WHEN excluded.decided_at > 0 AND excluded.decision_source NOT LIKE 'rule_%' AND excluded.decision_source != 'builtin_rule' THEN excluded.sensitive_hr
 		ELSE message_ai_meta.sensitive_hr END,
 	one_line_ask = CASE WHEN excluded.one_line_ask != '' THEN excluded.one_line_ask ELSE message_ai_meta.one_line_ask END,
 	summary_points_json = CASE WHEN excluded.summarized_at > 0 THEN excluded.summary_points_json ELSE message_ai_meta.summary_points_json END,

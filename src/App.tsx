@@ -86,6 +86,7 @@ import {
 import {
   buildClassificationRuleInput,
   matchRuleForMessage,
+  ruleMatchLabel,
   ruleToSaveInput,
 } from './services/classificationRules';
 import {
@@ -1842,7 +1843,7 @@ export function App() {
         if (active && active.isVip) {
           await mailClient.deleteClassificationRule(active.id, []);
           await refreshAfterClassificationChange();
-          restoreDeletedRuleWithFeedback(active, '已取消 VIP');
+          restoreDeletedRuleWithFeedback(active, `已取消 VIP（${ruleMatchLabel(active)}）`);
           return;
         }
         let input = buildClassificationRuleInput({
@@ -1893,7 +1894,7 @@ export function App() {
           await refreshAfterClassificationChange();
           restoreDeletedRuleWithFeedback(
             active,
-            matchType === 'sender_email' ? '已取消折叠此发件人通知' : '已取消折叠此域名通知'
+            `已取消折叠通知（${ruleMatchLabel(active)}）`
           );
           return;
         }
