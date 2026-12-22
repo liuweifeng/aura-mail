@@ -306,10 +306,19 @@ type SearchRequest struct {
 // SearchResult 返回本地毫秒级命中与服务端历史检索结果。
 type SearchResult struct {
 	Query          string           `json:"query"`
+	Parsed         *StructuredQuery `json:"parsed,omitempty"`
 	LocalMatches   []MessageSummary `json:"localMatches"`
 	RemoteMatches  []MessageSummary `json:"remoteMatches"`
 	RemoteSearched bool             `json:"remoteSearched"`
 	RemoteError    string           `json:"remoteError,omitempty"`
+	Warnings       []string         `json:"warnings,omitempty"`
+}
+
+// LocalSearchResult 是本地结构化搜索的完整结果，包含解析后的查询与温和降级警示。
+type LocalSearchResult struct {
+	Query    StructuredQuery  `json:"query"`
+	Matches  []MessageSummary `json:"matches"`
+	Warnings []string         `json:"warnings,omitempty"`
 }
 
 // CacheStats 汇总本地四层按需缓存的磁盘与条目占用。

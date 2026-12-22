@@ -339,12 +339,7 @@ WHERE b.cache_version < ?`, bodyCacheVersion)
 		if _, err := tx.Exec(`UPDATE messages SET body_cached = 0 WHERE id = ?`, b.messageID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, b.messageID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`
-INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text)
-VALUES (?, ?, ?, ?, ?, ?, '')`, b.messageID, b.accountID, b.subject, b.senderName, b.senderEmail, b.bodyPreview); err != nil {
+		if err := resetMessageFTSBodyTx(tx, b.messageID); err != nil {
 			return err
 		}
 		purgeDirs = append(purgeDirs, filepath.Join(s.attachmentDir, sanitizePathSegment(b.accountID), sanitizePathSegment(b.messageID)))
@@ -491,12 +486,7 @@ WHERE eas_remote_id != ''`)
 		if _, err := tx.Exec(`DELETE FROM attachments WHERE message_id = ?`, m.id); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, m.id); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`
-INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text)
-VALUES (?, ?, ?, ?, ?, ?, '')`, m.id, m.accountID, m.subject, m.senderName, m.senderEmail, m.bodyPreview); err != nil {
+		if err := resetMessageFTSBodyTx(tx, m.id); err != nil {
 			return err
 		}
 		purgeDirs = append(purgeDirs, filepath.Join(s.attachmentDir, sanitizePathSegment(m.accountID), sanitizePathSegment(m.id)))
