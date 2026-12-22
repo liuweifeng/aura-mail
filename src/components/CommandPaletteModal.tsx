@@ -176,7 +176,9 @@ export interface CommandPaletteModalProps {
    * PR-S3-4 跨邮件本地 RAG 问答接入点：仅在用户显式触发（Enter / 底部 AI 项）时调用。
    * 未传入该回调时面板展示中性占位且绝不发起任何 AI 请求。
    */
-  onAskMailbox?: (query: string) => Promise<AskMailboxResult>;
+  onAskMailbox?: (query: string, requestId: string) => Promise<AskMailboxResult>;
+  /** 可选 IPC 取消信号：取消进行中的问答请求（后端中止模型调用，不抓取或修改邮件）。 */
+  onCancelAskMailbox?: (requestId: string) => void;
 }
 
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
@@ -202,6 +204,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   onOpenFullSearch,
   onSearchServerHistory,
   onAskMailbox,
+  onCancelAskMailbox,
 }) => {
   const [input, setInput] = useState('');
   const [explicitMode, setExplicitMode] = useState<CommandPaletteMode | null>(null);
@@ -220,12 +223,25 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const searchSeqRef = useRef(0);
   const askSeqRef = useRef(0);
+  const activeAiRequestIdRef = useRef<string | null>(null);
+  const cancelAiRef = useRef(onCancelAskMailbox);
   const rawId = useId();
   const idBase = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
   const titleId = `command-palette-title-${idBase}`;
   const listboxId = `command-palette-listbox-${idBase}`;
   const aiPanelId = `command-palette-ai-${idBase}`;
+  const aiListboxId = `command-palette-ai-listbox-${idBase}`;
   const optionId = (index: number) => `command-palette-option-${idBase}-${index}`;
+
+  useEffect(() => {
+    cancelAiRef.current = onCancelAskMailbox;
+  }, [onCancelAskMailbox]);
+
+  const cancelInFlightAi = useCallback(() => {
+    const requestId = activeAiRequestIdRef.current;
+    activeAiRequestIdRef.current = null;
+    if (requestId) cancelAiRef.current?.(requestId);
+  }, []);
 
   const resolved = useMemo(
     () => resolvePaletteInput(input, explicitMode),
@@ -320,6 +336,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   // 打开时重置状态并聚焦输入框；关闭时恢复先前焦点（Portal 弹层不抢走上下文）。
   useEffect(() => {
     if (!open) return;
+    cancelInFlightAi();
     previousFocusRef.current =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -344,6 +361,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     return () => {
       window.cancelAnimationFrame(frame);
       askSeqRef.current += 1;
+      cancelInFlightAi();
       const previous = previousFocusRef.current;
       previousFocusRef.current = null;
       const active = typeof document !== 'undefined' ? document.activeElement : null;
@@ -353,7 +371,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         previous.focus({ preventScroll: true });
       }
     };
-  }, [open]);
+  }, [open, cancelInFlightAi]);
 
   const rawCommandItems = useMemo(
     () =>
@@ -507,13 +525,14 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   );
 
   const clearInput = useCallback(() => {
+    cancelInFlightAi();
     setInput('');
     setAiNotice(null);
     askSeqRef.current += 1;
     setAiAsk(EMPTY_AI_ASK_STATE);
     setActiveCitationIndex(-1);
     window.requestAnimationFrame(focusInput);
-  }, [focusInput]);
+  }, [focusInput, cancelInFlightAi]);
 
   const insertChip = useCallback(
     (chip: string) => {
@@ -540,6 +559,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       setInput(question);
       setAiNotice(null);
       window.requestAnimationFrame(focusInput);
+      cancelInFlightAi();
       if (!onAskMailbox) {
         askSeqRef.current += 1;
         setAiAsk(EMPTY_AI_ASK_STATE);
@@ -550,15 +570,19 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         return;
       }
       const seq = ++askSeqRef.current;
+      const requestId = `rag-${Date.now()}-${seq}`;
+      activeAiRequestIdRef.current = requestId;
       setAiAsk({ status: 'loading', question, result: null, error: null });
       setActiveCitationIndex(-1);
-      void onAskMailbox(question)
+      void onAskMailbox(question, requestId)
         .then((result) => {
           if (seq !== askSeqRef.current) return;
+          activeAiRequestIdRef.current = null;
           setAiAsk({ status: 'ready', question, result, error: null });
         })
         .catch((err) => {
           if (seq !== askSeqRef.current) return;
+          activeAiRequestIdRef.current = null;
           const detail = err instanceof Error ? err.message.trim() : '';
           setAiAsk({
             status: 'error',
@@ -568,15 +592,16 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
           });
         });
     },
-    [onAskMailbox, focusInput]
+    [onAskMailbox, focusInput, cancelInFlightAi]
   );
 
   const cancelAIAsk = useCallback(() => {
+    cancelInFlightAi();
     askSeqRef.current += 1;
     setAiAsk(EMPTY_AI_ASK_STATE);
     setActiveCitationIndex(-1);
     window.requestAnimationFrame(focusInput);
-  }, [focusInput]);
+  }, [focusInput, cancelInFlightAi]);
 
   const openRagMessage = useCallback(
     (messageId: string) => {
@@ -899,7 +924,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               value={input}
               role="combobox"
               aria-expanded={mode !== 'ai' || aiOpenableIds.length > 0}
-              aria-controls={mode === 'ai' ? aiPanelId : listboxId}
+              aria-controls={
+                mode === 'ai' ? (aiResult ? aiListboxId : aiPanelId) : listboxId
+              }
               aria-activedescendant={
                 mode === 'ai'
                   ? aiOpenableIds.length > 0 && activeCitationIndex >= 0
@@ -1195,7 +1222,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                       </div>
                     )}
 
-                    {aiCards.length > 0 && (
+                    {aiCards.length > 0 ? (
                       <div>
                         <div className="mb-1 flex items-center justify-between gap-2 px-1 text-[10.5px] font-medium tracking-wide text-zinc-400">
                           <span className="truncate">
@@ -1206,6 +1233,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                           <span className="shrink-0">↑↓ 选择 · ↵ 打开</span>
                         </div>
                         <div
+                          id={aiListboxId}
                           role="listbox"
                           aria-label={showCitationCards ? '引用来源' : '本地命中的相关邮件'}
                           className="space-y-1"
@@ -1268,6 +1296,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                           })}
                         </div>
                       </div>
+                    ) : (
+                      <div
+                        id={aiListboxId}
+                        role="listbox"
+                        aria-label="本地命中的相关邮件"
+                        className="sr-only"
+                      />
                     )}
 
                     <p className="px-1 text-[10.5px] leading-relaxed text-zinc-400">

@@ -790,6 +790,11 @@ func TestNormalizeRAGQueryForLocalRetrieval(t *testing.T) {
 			wantAbsent:   []string{"帮我", "邮件", "关于"},
 		},
 		{
+			raw:          "上周五的报销进展如何",
+			wantContains: []string{"after:7d", "报销"},
+			wantAbsent:   []string{"五的", "进展", "如何"},
+		},
+		{
 			raw:          "What is the latest conclusion about invoice?",
 			wantContains: []string{"invoice"},
 			wantAbsent:   []string{"latest", "conclusion", "what"},
@@ -807,5 +812,281 @@ func TestNormalizeRAGQueryForLocalRetrieval(t *testing.T) {
 				t.Fatalf("normalizeRAGQuery(%q) = %q，期望不包含 %q", tc.raw, got, absent)
 			}
 		}
+	}
+}
+
+func TestAskLocalMailboxCacheRespectsPolicyAndEndpoint(t *testing.T) {
+	f := newRAGFixture(t, func(call int, req ragChatRequest) (int, string, bool) {
+		return 200, mustJSON(t, map[string]any{
+			"answer":     "报销统一在周五提交，见 [#1]。",
+			"citations":  []map[string]any{{"messageId": "msg-policy", "quote": "报销统一在周五提交"}},
+			"confidence": "high",
+		}), false
+	})
+	f.addMail("msg-policy", "报销流程说明", "行政部", "admin@company.example", "报销统一在周五提交，差旅报销需附发票。", time.Now().Add(-time.Hour), nil)
+	ask := func() AskMailboxResult {
+		t.Helper()
+		res, err := f.svc.AskLocalMailbox(context.Background(), AskMailboxInput{AccountID: f.acc.ID, Query: "报销"})
+		if err != nil {
+			t.Fatalf("问答失败：%v", err)
+		}
+		return res
+	}
+	saveCfg := func(enabled bool, endpoint, model string, intranetOnly bool) {
+		t.Helper()
+		if _, err := f.svc.SaveAIConfig(SaveAIConfigInput{
+			Enabled:           enabled,
+			DecisionEndpoint:  "http://127.0.0.1:8000/v1/systemone",
+			DecisionModel:     "decision-model",
+			LLMEndpoint:       endpoint,
+			LLMModel:          model,
+			IntranetOnly:      intranetOnly,
+			ReplyTone:         "concise",
+			FollowUpHours:     48,
+			AutoAnalyzeOnSync: true,
+		}); err != nil {
+			t.Fatalf("保存 AI 配置失败：%v", err)
+		}
+	}
+
+	first := ask()
+	if first.Mode != ragModeAnswered || first.Cached {
+		t.Fatalf("首次问答应生成回答：%+v", first)
+	}
+	if f.llm.callCount() != 1 {
+		t.Fatalf("首次问答应调用模型 1 次：%d", f.llm.callCount())
+	}
+
+	// 先写缓存，再关闭 AI：策略校验必须先于缓存读取，不能返回旧 answered。
+	f.setAIDisabled()
+	disabled := ask()
+	if disabled.Mode != ragModeDegraded || disabled.Cached {
+		t.Fatalf("AI 关闭后即使有缓存也必须降级：%+v", disabled)
+	}
+	if !strings.Contains(disabled.DegradedReason, "AI 引擎当前已关闭") {
+		t.Fatalf("AI 关闭降级原因异常：%q", disabled.DegradedReason)
+	}
+	if f.llm.callCount() != 1 {
+		t.Fatalf("AI 关闭时不应调用模型：%d", f.llm.callCount())
+	}
+
+	// 重新开启同一端点与模型：缓存仍有效且命中。
+	saveCfg(true, f.llm.server.URL+"/v1/chat/completions", "deepseek-chat", true)
+	reEnabled := ask()
+	if reEnabled.Mode != ragModeAnswered || !reEnabled.Cached {
+		t.Fatalf("恢复相同配置后应命中旧缓存：%+v", reEnabled)
+	}
+	if f.llm.callCount() != 1 {
+		t.Fatalf("命中缓存不应调用模型：%d", f.llm.callCount())
+	}
+
+	// 同模型名切换新端点：LLMEndpoint 纳入缓存键后必须重新请求。
+	saveCfg(true, f.llm.server.URL+"/v1/chat/completions?endpoint=alt", "deepseek-chat", true)
+	altEndpoint := ask()
+	if altEndpoint.Mode != ragModeAnswered || altEndpoint.Cached {
+		t.Fatalf("切换 LLMEndpoint 后不应复用旧缓存：%+v", altEndpoint)
+	}
+	if f.llm.callCount() != 2 {
+		t.Fatalf("切换端点应重新调用模型：%d", f.llm.callCount())
+	}
+
+	// 切换为公网端点并开启纯内网隔离：护栏必须拦截且优先于缓存。
+	if _, err := f.store.SaveAIConfig(AIConfig{
+		Enabled:      true,
+		LLMEndpoint:  "https://api.openai.com/v1/chat/completions",
+		LLMModel:     "deepseek-chat",
+		IntranetOnly: true,
+		ReplyTone:    "concise",
+	}); err != nil {
+		t.Fatalf("写入隔离测试配置失败：%v", err)
+	}
+	blocked := ask()
+	if blocked.Mode != ragModeDegraded || blocked.Cached || !strings.Contains(blocked.DegradedReason, "仅限本机与内网") {
+		t.Fatalf("纯内网隔离应先于缓存拦截公网端点：%+v", blocked)
+	}
+	if f.llm.callCount() != 2 {
+		t.Fatalf("隔离拦截不应发起新请求：%d", f.llm.callCount())
+	}
+}
+
+func TestAskLocalMailboxCanceledContextSkipsBreaker(t *testing.T) {
+	f := newRAGFixture(t, func(call int, req ragChatRequest) (int, string, bool) {
+		return 200, mustJSON(t, map[string]any{"answer": "不应返回", "citations": []map[string]any{}}), false
+	})
+	f.addMail("msg-canceled", "报销说明", "财务部", "finance@company.example", "报销统一在周五提交。", time.Now().Add(-time.Hour), nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res, err := f.svc.AskLocalMailbox(ctx, AskMailboxInput{AccountID: f.acc.ID, Query: "报销"})
+	if err != nil {
+		t.Fatalf("取消应返回降级结果而非错误：%v", err)
+	}
+	if res.Mode != ragModeDegraded || !strings.Contains(res.DegradedReason, "已取消本次提问") {
+		t.Fatalf("取消应返回中性取消提示：%+v", res)
+	}
+	if f.llm.callCount() != 0 {
+		t.Fatalf("已取消的上下文不应发起模型请求：%d", f.llm.callCount())
+	}
+	if snap := f.svc.llmBreakerSnapshot(); snap.State == breakerOpen || snap.FailureStreak != 0 {
+		t.Fatalf("上下文取消不应计入退避熔断：%+v", snap)
+	}
+}
+
+func TestAskLocalMailboxCancelSignalAbortsRequestAndSkipsBreaker(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	f := newRAGFixture(t, func(call int, req ragChatRequest) (int, string, bool) {
+		once.Do(func() { close(started) })
+		<-release
+		return 200, mustJSON(t, map[string]any{"answer": "不应返回", "citations": []map[string]any{}}), false
+	})
+	f.addMail("msg-ipc-cancel", "报销说明", "财务部", "finance@company.example", "报销统一在周五提交。", time.Now().Add(-time.Hour), nil)
+
+	type outcome struct {
+		res AskMailboxResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := f.svc.AskLocalMailbox(context.Background(), AskMailboxInput{
+			AccountID: f.acc.ID,
+			Query:     "报销",
+			RequestID: "req-cancel-ipc",
+		})
+		done <- outcome{res: res, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("模型请求未在预期时间内开始")
+	}
+	if !f.svc.CancelAskMailbox("req-cancel-ipc") {
+		t.Fatal("CancelAskMailbox 应找到并取消进行中的请求")
+	}
+	close(release)
+
+	var got outcome
+	select {
+	case got = <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("取消后请求未在预期时间内返回")
+	}
+	if got.err != nil {
+		t.Fatalf("取消应返回降级结果而非错误：%v", got.err)
+	}
+	if got.res.Mode != ragModeDegraded || !strings.Contains(got.res.DegradedReason, "已取消本次提问") {
+		t.Fatalf("IPC 取消应返回中性取消提示：%+v", got.res)
+	}
+	if snap := f.svc.llmBreakerSnapshot(); snap.State == breakerOpen || snap.FailureStreak != 0 {
+		t.Fatalf("用户取消不应计入连接退避熔断：%+v", snap)
+	}
+	if f.svc.CancelAskMailbox("req-cancel-ipc") {
+		t.Fatal("已结束的 RequestID 再次取消应返回 false")
+	}
+	if f.svc.CancelAskMailbox("  ") {
+		t.Fatal("空 RequestID 取消应返回 false")
+	}
+}
+
+func TestAskLocalMailboxThreadFactHidesSensitiveHRAndCacheInvalidatesOnContentChange(t *testing.T) {
+	f := newRAGFixture(t, func(call int, req ragChatRequest) (int, string, bool) {
+		return 200, mustJSON(t, map[string]any{
+			"answer":     "根据本地会话统计，该会话最新一封来自我。",
+			"citations":  []map[string]any{},
+			"confidence": "medium",
+		}), false
+	})
+	now := time.Now()
+	const threadGUID = "fedcba9876543210fedcba9876543210"
+	base := MessageSummary{
+		ID:               "msg-unreplied-thread",
+		AccountID:        f.acc.ID,
+		FolderID:         f.inbox.ID,
+		RemoteID:         "msg-unreplied-thread",
+		ConversationGUID: threadGUID,
+		Subject:          "季度复盘报销进度",
+		SenderName:       "Sender Thread",
+		SenderEmail:      "sender.thread@example.com",
+		To:               []EmailAddress{{Name: "我", Email: f.acc.Email}},
+		BodyPreview:      "报销进度如何？",
+		ReceivedAt:       now.Add(-3 * 24 * time.Hour).UnixMilli(),
+	}
+	myReply := MessageSummary{
+		ID:               "msg-thread-my-reply",
+		AccountID:        f.acc.ID,
+		FolderID:         f.inbox.ID,
+		RemoteID:         "msg-thread-my-reply",
+		ConversationGUID: threadGUID,
+		Subject:          "Re: 季度复盘报销进度",
+		SenderName:       "我",
+		SenderEmail:      f.acc.Email,
+		To:               []EmailAddress{{Name: "Sender Thread", Email: "sender.thread@example.com"}},
+		BodyPreview:      "报销已提交，请确认。",
+		ReceivedAt:       now.Add(-24 * time.Hour).UnixMilli(),
+	}
+	hrLatest := MessageSummary{
+		ID:               "msg-thread-hr-secret",
+		AccountID:        f.acc.ID,
+		FolderID:         f.inbox.ID,
+		RemoteID:         "msg-thread-hr-secret",
+		ConversationGUID: threadGUID,
+		Subject:          "工资条与薪资调整",
+		SenderName:       "HR Secret",
+		SenderEmail:      "hr.secret@example.com",
+		To:               []EmailAddress{{Name: "我", Email: f.acc.Email}},
+		BodyPreview:      "本月工资条与薪资调整明细。",
+		ReceivedAt:       now.Add(-12 * time.Hour).UnixMilli(),
+	}
+	if err := f.store.UpsertMessageSummaries([]MessageSummary{base, myReply, hrLatest}); err != nil {
+		t.Fatalf("写入会话邮件失败：%v", err)
+	}
+	if err := f.store.SaveCachedBody(base.ID, "text", "", "报销进度如何？", 20); err != nil {
+		t.Fatalf("写入正文失败：%v", err)
+	}
+	if err := f.store.SaveCachedBody(myReply.ID, "text", "", "报销已提交，请确认。", 20); err != nil {
+		t.Fatalf("写入正文失败：%v", err)
+	}
+	if err := f.store.SaveCachedBody(hrLatest.ID, "text", "", "本月工资条与薪资调整明细。", 20); err != nil {
+		t.Fatalf("写入正文失败：%v", err)
+	}
+
+	res, err := f.svc.AskLocalMailbox(context.Background(), AskMailboxInput{AccountID: f.acc.ID, Query: "上周谁还没回复报销"})
+	if err != nil || res.Mode != ragModeAnswered {
+		t.Fatalf("未回复问答失败：res=%+v err=%v", res, err)
+	}
+	userPrompt := f.llm.requests()[0].message("user")
+	for _, forbidden := range []string{"HR Secret", "hr.secret@example.com", "工资条", "薪资调整"} {
+		if strings.Contains(userPrompt, forbidden) {
+			t.Fatalf("会话事实不得泄露敏感人事邮件信息（%q）：\n%s", forbidden, userPrompt)
+		}
+	}
+	for _, want := range []string{"本地会话事实", "同会话共 2 封", "我回复 1 封", "会话最新一封来自 我（我）"} {
+		if !strings.Contains(userPrompt, want) {
+			t.Fatalf("会话事实应排除敏感 HR 后统计（缺少 %q）：\n%s", want, userPrompt)
+		}
+	}
+	if f.llm.callCount() != 1 {
+		t.Fatalf("首次未回复问答应调用模型 1 次：%d", f.llm.callCount())
+	}
+
+	// 同会话摘要更新后送审内容变化，内容摘要纳入缓存键后必须重新生成而非命中旧缓存。
+	if err := f.store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID:     base.ID,
+		OneLineAsk:    "更新后的最新报销结论摘要",
+		SummaryPoints: []string{"新增要点"},
+	}); err != nil {
+		t.Fatalf("写入 AI 摘要失败：%v", err)
+	}
+	second, err := f.svc.AskLocalMailbox(context.Background(), AskMailboxInput{AccountID: f.acc.ID, Query: "上周谁还没回复报销"})
+	if err != nil || second.Mode != ragModeAnswered {
+		t.Fatalf("摘要更新后问答失败：res=%+v err=%v", second, err)
+	}
+	if second.Cached {
+		t.Fatal("摘要变更后不应命中旧缓存")
+	}
+	if f.llm.callCount() != 2 {
+		t.Fatalf("摘要变更后应重新调用模型：%d", f.llm.callCount())
 	}
 }

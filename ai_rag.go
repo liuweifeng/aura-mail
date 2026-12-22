@@ -95,7 +95,7 @@ var ragQueryNoisePhrases = []string{
 	"请问", "查一下", "找一下", "看一下", "看看", "告诉我",
 	"有哪些", "有什么", "是什么", "为什么", "怎么样", "怎么", "如何", "是否", "有没有", "能不能",
 	"哪些", "哪个", "哪里", "什么", "谁还没", "谁还", "还有谁", "谁",
-	"吗", "呢", "吧", "啊", "呀",
+	"吗", "呢", "吧", "啊", "呀", "的",
 	"关于", "对于", "针对", "以及", "或者", "还有", "和",
 	"邮件", "信件", "消息",
 	"回复", "回信", "还没", "还没有", "没有回复", "未回复", "没回复",
@@ -359,14 +359,51 @@ func (s *MailService) ragAnswerCache() *ragAnswerCache {
 	return s.ragCache
 }
 
-func buildRAGCacheKey(query, accountID string, mails []ragSelectedMail, model string) string {
+func (s *MailService) registerRAGCancel(requestID string, cancel context.CancelFunc) func() {
+	id := strings.TrimSpace(requestID)
+	if id == "" || cancel == nil {
+		return func() {}
+	}
+	s.ragCancelMu.Lock()
+	if s.ragCancels == nil {
+		s.ragCancels = make(map[string]context.CancelFunc)
+	}
+	s.ragCancels[id] = cancel
+	s.ragCancelMu.Unlock()
+	return func() {
+		s.ragCancelMu.Lock()
+		delete(s.ragCancels, id)
+		s.ragCancelMu.Unlock()
+	}
+}
+
+// CancelAskMailbox 按 RequestID 取消正在进行的本地 RAG 问答：仅中止本次模型调用并跳过失败退避记账，
+// 不修改任何本地邮件或缓存；找不到对应请求时返回 false。
+func (s *MailService) CancelAskMailbox(requestID string) bool {
+	id := strings.TrimSpace(requestID)
+	if id == "" {
+		return false
+	}
+	s.ragCancelMu.Lock()
+	cancel := s.ragCancels[id]
+	delete(s.ragCancels, id)
+	s.ragCancelMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
+}
+
+func buildRAGCacheKey(query, accountID string, mails []ragSelectedMail, model, endpoint string) string {
 	normQuery := strings.ToLower(strings.Join(strings.Fields(query), " "))
 	entries := make([]string, 0, len(mails))
 	for _, mail := range mails {
-		entries = append(entries, fmt.Sprintf("%s:%d:%t", mail.Message.ID, mail.Message.ReceivedAt, mail.Message.BodyCached))
+		contentDigest := sha256.Sum256([]byte(mail.Content))
+		entries = append(entries, fmt.Sprintf("%s:%d:%t:%x", mail.Message.ID, mail.Message.ReceivedAt, mail.Message.BodyCached, contentDigest[:8]))
 	}
 	sort.Strings(entries)
-	raw := normQuery + "|" + strings.TrimSpace(accountID) + "|" + strings.Join(entries, "|") + "|" + strings.TrimSpace(model)
+	raw := normQuery + "|" + strings.TrimSpace(accountID) + "|" + strings.Join(entries, "|") + "|" + strings.TrimSpace(model) + "|" + strings.TrimSpace(endpoint)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
@@ -392,6 +429,10 @@ func (s *MailService) AskLocalMailbox(ctx context.Context, input AskMailboxInput
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	requestCtx, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	unregisterCancel := s.registerRAGCancel(input.RequestID, cancelRequest)
+	defer unregisterCancel()
 	query := strings.TrimSpace(input.Query)
 	accountID := strings.TrimSpace(input.AccountID)
 	if query == "" {
@@ -458,15 +499,8 @@ func (s *MailService) AskLocalMailbox(ctx context.Context, input AskMailboxInput
 		return base, nil
 	}
 
-	cacheKey := buildRAGCacheKey(query, accountID, selected, cfg.LLMModel)
-	cache := s.ragAnswerCache()
-	if cached, ok := cache.get(cacheKey); ok {
-		out := cloneAskMailboxResult(cached)
-		out.Cached = true
-		out.Query = query
-		return out, nil
-	}
-
+	// 策略校验先于缓存读取：AI 关闭、纯内网拦截或熔断期间即使存在旧缓存也返回中性降级，
+	// 保证结果与当前配置状态一致。
 	if !cfg.Enabled {
 		return degradeAskResult(base, "AI 引擎当前已关闭，请在「设置 → AI 助手」中开启；以下为本地检索命中的相关邮件。"), nil
 	}
@@ -476,18 +510,30 @@ func (s *MailService) AskLocalMailbox(ctx context.Context, input AskMailboxInput
 	if aErr := s.allowLLMCall(cfg); aErr != nil {
 		return degradeAskResult(base, aErr.Error()), nil
 	}
+	if errors.Is(requestCtx.Err(), context.Canceled) {
+		return degradeAskResult(base, "已取消本次提问。"), nil
+	}
+
+	cacheKey := buildRAGCacheKey(query, accountID, selected, cfg.LLMModel, cfg.LLMEndpoint)
+	cache := s.ragAnswerCache()
+	if cached, ok := cache.get(cacheKey); ok {
+		out := cloneAskMailboxResult(cached)
+		out.Cached = true
+		out.Query = query
+		return out, nil
+	}
 
 	sysPrompt, userPrompt := buildRAGPrompts(query, selected)
-	llmCtx, cancel := context.WithTimeout(ctx, ragRequestTimeout)
+	llmCtx, cancel := context.WithTimeout(requestCtx, ragRequestTimeout)
 	defer cancel()
 	content, modelUsed, _, callErr := s.callChatCompletions(llmCtx, cfg, sysPrompt, userPrompt, true, ragMaxOutputTokens)
 	if callErr != nil {
-		neutralErr := s.recordLLMCallFailure(cfg, callErr)
-		reason := neutralErr.Error()
-		if errors.Is(ctx.Err(), context.Canceled) {
-			reason = "已取消本次提问。"
+		// 用户取消（含跨 IPC CancelAskMailbox）不记入连接退避，避免误熔断。
+		if errors.Is(requestCtx.Err(), context.Canceled) {
+			return degradeAskResult(base, "已取消本次提问。"), nil
 		}
-		return degradeAskResult(base, reason), nil
+		neutralErr := s.recordLLMCallFailure(cfg, callErr)
+		return degradeAskResult(base, neutralErr.Error()), nil
 	}
 	s.recordLLMCallSuccess()
 	if modelUsed == "" {
@@ -576,6 +622,18 @@ func (s *MailService) ragThreadFact(store *MailStore, msg MessageSummary) string
 	if len(thread) == 0 {
 		return ""
 	}
+	// 敏感人事邮件不参与会话事实统计，避免向模型泄露其发件人、存在性或回复计数。
+	safeThread := make([]MessageSummary, 0, len(thread))
+	for _, item := range thread {
+		if s.isSensitiveHRForRAG(store, item) {
+			continue
+		}
+		safeThread = append(safeThread, item)
+	}
+	if len(safeThread) == 0 {
+		return ""
+	}
+	thread = safeThread
 	acc, err := store.GetAccount(msg.AccountID)
 	if err != nil {
 		return ""
@@ -609,6 +667,25 @@ func (s *MailService) ragThreadFact(store *MailStore, msg MessageSummary) string
 		"本地会话事实（本地统计，非邮件原文）：同会话共 %d 封；这封邮件之后我回复 %d 封、对方回复 %d 封；会话最新一封来自 %s（%s）。",
 		len(thread), myAfter, otherAfter, latestWho, latestSide,
 	)
+}
+
+// isSensitiveHRForRAG 判断单封邮件是否命中 HR/薪资敏感双层拦截（AI 标记 + 关键词兜底），
+// 仅用于会话事实统计与 RAG 送审集合排除，不产生任何远端请求。
+func (s *MailService) isSensitiveHRForRAG(store *MailStore, msg MessageSummary) bool {
+	if msg.AI != nil && msg.AI.SensitiveHR {
+		return true
+	}
+	if meta, ok, err := store.GetMessageAIMeta(msg.ID); err == nil && ok && meta.SensitiveHR {
+		return true
+	}
+	bodyText := ""
+	if _, bodyHTML, text, ok, err := store.GetCachedBodyChecked(msg.ID, msg); err == nil && ok {
+		bodyText = strings.TrimSpace(text)
+		if bodyText == "" && strings.TrimSpace(bodyHTML) != "" {
+			bodyText = strings.TrimSpace(stripHTMLToPlainText(bodyHTML))
+		}
+	}
+	return isSensitiveHRMessage(msg, bodyText)
 }
 
 // ragMailContent 只读取本机 SQLite 的既有摘要与正文缓存，绝不触发任何远端协议拉取。

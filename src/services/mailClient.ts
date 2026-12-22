@@ -538,6 +538,12 @@ export const mailClient = {
     return MailService.askLocalMailbox(input);
   },
 
+  /** 按 RequestID 取消进行中的本地 RAG 问答（仅中止本次模型调用，不修改本地邮件或缓存）。 */
+  async cancelAskMailbox(requestId: string): Promise<boolean> {
+    if (!isMyGo() || !requestId.trim()) return false;
+    return MailService.cancelAskMailbox(requestId);
+  },
+
   async summarizeMessageWithAI(messageId: string, force = false): Promise<MessageAIMeta> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中使用 AI 摘要');
     return MailService.summarizeMessageWithAI(messageId, force);

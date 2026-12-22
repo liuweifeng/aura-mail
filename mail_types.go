@@ -295,11 +295,14 @@ type LocalDraft struct {
 
 // MessageListQuery 控制本地 SQLite 列表过滤条件。
 type MessageListQuery struct {
-	AccountID string `json:"accountId"` // 空或 "all" 表示聚合全部账号
-	FolderID  string `json:"folderId,omitempty"`
-	View      string `json:"view"` // inbox | unread | starred | snoozed | archived | folder
-	Limit     int    `json:"limit,omitempty"`
-	Offset    int    `json:"offset,omitempty"`
+	AccountID          string `json:"accountId"` // 空或 "all" 表示聚合全部账号
+	FolderID           string `json:"folderId,omitempty"`
+	View               string `json:"view"` // inbox | unread | starred | snoozed | archived | folder
+	UnreadOnly         bool   `json:"unreadOnly,omitempty"`
+	HasAttachmentsOnly bool   `json:"hasAttachmentsOnly,omitempty"`
+	StarredOnly        bool   `json:"starredOnly,omitempty"`
+	Limit              int    `json:"limit,omitempty"`
+	Offset             int    `json:"offset,omitempty"`
 }
 
 // SearchRequest 控制双轨搜索（本地 FTS5 + 服务端历史全量检索）。
@@ -332,6 +335,8 @@ type LocalSearchResult struct {
 type AskMailboxInput struct {
 	AccountID string `json:"accountId"`
 	Query     string `json:"query"`
+	// RequestID 用于跨 IPC 取消正在进行的问答请求（取消仅中止本次模型调用，不影响本地数据）。
+	RequestID string `json:"requestId,omitempty"`
 }
 
 // AskMailboxCitation 是一条通过白名单校验的引用来源，附带本地回填的真实邮件字段。

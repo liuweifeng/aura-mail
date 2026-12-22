@@ -1737,6 +1737,17 @@ func (s *MailStore) ListMessages(q MessageListQuery) ([]MessageSummary, error) {
 		conditions = append(conditions, "f.folder_type = 'inbox' AND m.local_archived = 0 AND m.local_snoozed_until = ''")
 	}
 
+	// 快捷筛选芯片是正交条件，与视图/文件夹/账号条件 AND 组合。
+	if q.UnreadOnly {
+		conditions = append(conditions, "m.is_read = 0")
+	}
+	if q.HasAttachmentsOnly {
+		conditions = append(conditions, "m.has_attachments = 1")
+	}
+	if q.StarredOnly {
+		conditions = append(conditions, "m.local_starred = 1")
+	}
+
 	whereClause := ""
 	if len(conditions) > 0 {
 		whereClause = "WHERE " + strings.Join(conditions, " AND ")

@@ -180,6 +180,8 @@ export interface AskMailboxFallbackMatch {
 export interface AskMailboxInput {
   accountId: string;
   query: string;
+  /** RequestID 用于跨 IPC 取消正在进行的问答请求（取消仅中止本次模型调用，不影响本地数据）。 */
+  requestId?: string;
 }
 
 /** AskMailboxResult 是问答结果，包含结构化回答、可溯源引用、降级命中与诚实的隐私/跳数说明。 */
@@ -723,6 +725,9 @@ export interface MessageListQuery {
   folderId?: string;
   /** inbox | unread | starred | snoozed | archived | folder */
   view: string;
+  unreadOnly?: boolean;
+  hasAttachmentsOnly?: boolean;
+  starredOnly?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -1120,6 +1125,11 @@ export const MailService = {
   batchSetRead: bind<[BatchReadInput], void>("MailService.BatchSetRead", (input: BatchReadInput) => [input]),
   /** BuildMCPClientSnippet 按需从钥匙串读取 Token 并组装客户端接入片段，仅供用户点击复制时一次性写入剪贴板。 */
   buildMCPClientSnippet: bind<[string], string>("MailService.BuildMCPClientSnippet", (format: string) => [format]),
+  /**
+   * CancelAskMailbox 按 RequestID 取消正在进行的本地 RAG 问答：仅中止本次模型调用并跳过失败退避记账，
+   * 不修改任何本地邮件或缓存；找不到对应请求时返回 false。
+   */
+  cancelAskMailbox: bind<[string], boolean>("MailService.CancelAskMailbox", (requestID: string) => [requestID]),
   /** ClearAccountEASFallback 解绑指定 EWS 账号的外网免 VPN ActiveSync 备用通道。 */
   clearAccountEASFallback: bind<[string], Account>("MailService.ClearAccountEASFallback", (accountID: string) => [accountID]),
   clearAttachmentCache: bind<[], CacheStats>("MailService.ClearAttachmentCache", () => []),
