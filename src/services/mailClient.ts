@@ -61,6 +61,7 @@ import {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SnoozeWokenPayload,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -130,6 +131,7 @@ export type {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SnoozeWokenPayload,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -654,6 +656,11 @@ export const mailClient = {
   onMailUpdated(listener: (reason: string) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailUpdated.on(listener);
+  },
+
+  onSnoozeWoken(listener: (payload: SnoozeWokenPayload) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.mailSnoozeWoken.on(listener);
   },
 
   onNotificationClick(listener: (messageId: string) => void): () => void {

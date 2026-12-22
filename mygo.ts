@@ -626,6 +626,8 @@ export interface MessageDetail {
   ai?: MessageAIMeta;
   localArchived: boolean;
   localSnoozedUntil?: string;
+  /** LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。 */
+  localSnoozedSetAt?: number;
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
@@ -693,6 +695,8 @@ export interface MessageSummary {
   ai?: MessageAIMeta;
   localArchived: boolean;
   localSnoozedUntil?: string;
+  /** LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。 */
+  localSnoozedSetAt?: number;
   bodyCached: boolean;
   /** local | remote-search */
   source?: string;
@@ -830,6 +834,13 @@ export interface SendMailInput {
   attachmentPaths?: string[];
   inlineAttachments?: InlineAttachmentInput[];
   draftId?: string;
+}
+
+/** SnoozeWokenPayload 描述一次稍后邮件唤醒（到期或对方提前回复），供主窗口展示轻提示与静默刷新。 */
+export interface SnoozeWokenPayload {
+  /** due | reply */
+  reason: string;
+  messages: MessageSummary[];
 }
 
 /** SyncProgressEvent 用于通过 MyGo Event 向前端推送同步进度。 */
@@ -1215,13 +1226,15 @@ export const events = {
   mailUpdated: event<string>("mail:updated"),
   /** ReadStateCommitted 在 SQLite 提交后发布已读状态，不等待网络写回。 */
   mailReadCommitted: event<ReadStateCommit[]>("mail:read-committed"),
+  /** SnoozeWoken 在稍后邮件被唤醒回收时推送给主窗口前端。 */
+  mailSnoozeWoken: event<SnoozeWokenPayload>("mail:snooze-woken"),
   /** MenuAction 用于将 macOS 原生菜单栏的动作通知前端，避免菜单与 WebView 快捷键冲突。 */
   menuAction: event<string>("menu:action"),
   /** MenuBarUpdated 在菜单栏快照或概览变化时通知面板前端刷新。 */
   menubarUpdated: event<string>("menubar:updated"),
   /** MainWindowCommand 由菜单栏面板向主窗口派发唤醒与导航指令。 */
   appCommand: event<MainWindowCommandPayload>("app:command"),
-  /** NotificationClick 点击「新邮件」系统通知时，将目标邮件 ID 推送给主窗口前端。 */
+  /** NotificationClick 点击「新邮件」或稍后到期系统通知时，将目标邮件 ID 推送给主窗口前端。 */
   mailNotificationClick: event<string>("mail:notification-click"),
   /** UpdateProgress 在下载更新包时向前端广播已下载字节数与总量，供进度条展示。 */
   updateProgress: event<UpdateProgressEvent>("update:progress"),

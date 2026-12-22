@@ -64,14 +64,17 @@ type MailService struct {
 	autoUnavailableScope    string                     // 最近一次广播的不可用服务（decision / llm）
 	transportMu             sync.RWMutex
 	transportState          map[string]*ewsFallbackState
-	easFolderSyncMu         sync.Mutex             // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
-	easFolderOpMu           sync.Mutex             // 保护 easFolderOpLocks map
-	easFolderOpLocks        map[string]*sync.Mutex // 按 (accountID, folderID) 串行化 EAS AirSync:Sync 读写，锁序：folderOpLock -> easFolderSyncMu
-	outboxFlushMu           sync.Mutex             // 保护 outboxFlushLocks map
-	outboxFlushLocks        map[string]*sync.Mutex // 按 accountID 串行化状态写回重试队列消费（最外层锁）
-	statusWriteMu           sync.Mutex             // 保护 statusWriteLocks map
-	statusWriteLocks        map[string]*sync.Mutex // 按 (messageID, field) 串行化单邮件单字段写回
-	outboxNowFn             func() time.Time       // 可选时间源（默认 time.Now），便于单测确定性验证退避
+	easFolderSyncMu         sync.Mutex                     // 串行化 EAS FolderSync 目录映射刷新，避免同期多次自愈重复拉取目录树
+	easFolderOpMu           sync.Mutex                     // 保护 easFolderOpLocks map
+	easFolderOpLocks        map[string]*sync.Mutex         // 按 (accountID, folderID) 串行化 EAS AirSync:Sync 读写，锁序：folderOpLock -> easFolderSyncMu
+	outboxFlushMu           sync.Mutex                     // 保护 outboxFlushLocks map
+	outboxFlushLocks        map[string]*sync.Mutex         // 按 accountID 串行化状态写回重试队列消费（最外层锁）
+	statusWriteMu           sync.Mutex                     // 保护 statusWriteLocks map
+	statusWriteLocks        map[string]*sync.Mutex         // 按 (messageID, field) 串行化单邮件单字段写回
+	outboxNowFn             func() time.Time               // 可选时间源（默认 time.Now），便于单测确定性验证退避
+	snoozeNowFn             func() time.Time               // 可选时间源（默认 time.Now），便于单测确定性验证稍后到期巡检
+	snoozeNotifyFn          func(mygo.NotificationOptions) // 可选通知出口，便于单测验证通知参数
+	dockBadgeFn             func(string)                   // 可选 Dock 角标出口，便于单测避免依赖桌面主循环
 	pushMu                  sync.RWMutex
 	pushWorkers             map[string]*pushWorkerHandle
 	bgStopCh                chan struct{}
@@ -87,7 +90,7 @@ type MailService struct {
 	menuBarOpenMainHook     func(action, messageID string)
 	menuBarHideHook         func()
 	mailUpdatedHook         func(reason string) // 可选通知钩子（复用 menuBarHookMu），便于单测验证广播
-	menuBarOverviewMu       sync.Mutex // 统一串行化手动与自动 AI 概览刷新，避免后写覆盖先写
+	menuBarOverviewMu       sync.Mutex          // 统一串行化手动与自动 AI 概览刷新，避免后写覆盖先写
 	menuBarOverviewAutoMu   sync.Mutex
 	menuBarOverviewLastAuto time.Time
 	menuBarBadParseFP       string    // 最近一次返回非法 JSON 的指纹（短时负缓存防重复消耗 Token）
@@ -114,6 +117,8 @@ func (s *MailService) EnableDesktopIntegration() {
 	// 启动时先对旧库中历史遗留的未读计数漂移做一次自愈，再刷新 Dock 红点
 	s.healStoredUnreadCountsOnStartup()
 	s.RefreshDockBadge()
+	// 离线期间已到期的稍后邮件在启动时立即唤醒回收，避免停留在「稍后处理」等待下一轮 30s 巡检
+	s.wakeDueSnoozedMessagesSafe()
 }
 
 // NotificationClickReady 由主窗口前端在挂载并订阅通知点击事件后调用，返回启动期间暂存的待打开邮件 ID。
@@ -165,7 +170,11 @@ func (s *MailService) RefreshDockBadge() {
 		return
 	}
 	label := formatDockBadgeLabel(store.GetInboxUnreadCount())
-	mygo.App.Dock.SetBadge(label)
+	if s.dockBadgeFn != nil {
+		s.dockBadgeFn(label)
+	} else {
+		mygo.App.Dock.SetBadge(label)
+	}
 	s.notifyMenuBarSync()
 }
 
@@ -462,6 +471,8 @@ func (s *MailService) StartBackgroundSync() {
 				if err != nil {
 					continue
 				}
+				// 无论是否开启自动同步轮询，都轻量检查到期的稍后处理邮件并自动回收
+				s.wakeDueSnoozedMessagesSafe()
 				settings := store.GetSyncSettings()
 				if settings.AutoSyncMinutes <= 0 {
 					// 即使关闭了自动轮询，仍轻量检查是否有到期的本地状态写回重试任务
@@ -504,6 +515,7 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 	defer cancel()
 
 	var newlyArrived []MessageSummary
+	var newlyStored []MessageSummary
 	countsChanged := false
 	for _, acc := range accounts {
 		if ctx.Err() != nil {
@@ -540,6 +552,7 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 						return uErr
 					}
 					for _, m := range inserted {
+						newlyStored = append(newlyStored, m)
 						if !m.IsRead {
 							newlyArrived = append(newlyArrived, m)
 						}
@@ -556,6 +569,9 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 						}
 						if _, exists := knownIDs[checkID]; !exists && !m.IsRead {
 							newlyArrived = append(newlyArrived, m)
+						}
+						if _, exists := knownIDs[checkID]; !exists {
+							newlyStored = append(newlyStored, m)
 						}
 					}
 				}
@@ -580,6 +596,7 @@ func (s *MailService) runBackgroundPollOnceWithContext(parentCtx context.Context
 	if parentCtx.Err() != nil {
 		return
 	}
+	s.wakeSnoozedByIncoming(newlyStored)
 	if len(newlyArrived) > 0 {
 		s.RefreshDockBadge()
 		s.emitMailUpdated("background-sync")

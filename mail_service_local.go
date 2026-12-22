@@ -763,11 +763,11 @@ func (s *MailService) SetLocalSnoozed(messageID string, until string) error {
 	if err != nil {
 		return err
 	}
-	if err := store.SetLocalSnoozed(messageID, until); err != nil {
+	if err := store.SetLocalSnoozedAt(messageID, until, s.snoozeNow().UnixMilli()); err != nil {
 		return err
 	}
 	s.notifyMenuBarSync()
-	_ = MailUpdated.Broadcast("local-triage")
+	s.emitMailUpdated("local-triage")
 	return nil
 }
 

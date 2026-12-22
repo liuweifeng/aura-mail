@@ -1564,16 +1564,20 @@ ON CONFLICT(account_id, remote_id) DO UPDATE SET
 			rememberStored(i, targetID)
 			if conflictID == "" {
 				inserted = append(inserted, MessageSummary{
-					ID:          targetID,
-					AccountID:   m.AccountID,
-					FolderID:    m.FolderID,
-					RemoteID:    newRemote,
-					EASRemoteID: easID,
-					Subject:     m.Subject,
-					SenderName:  m.SenderName,
-					SenderEmail: m.SenderEmail,
-					ReceivedAt:  m.ReceivedAt,
-					IsRead:      m.IsRead,
+					ID:                targetID,
+					AccountID:         m.AccountID,
+					FolderID:          m.FolderID,
+					RemoteID:          newRemote,
+					EASRemoteID:       easID,
+					ConversationID:    m.ConversationID,
+					ConversationGUID:  convGUID,
+					InternetMessageID: m.InternetMessageID,
+					Subject:           m.Subject,
+					SenderName:        m.SenderName,
+					SenderEmail:       m.SenderEmail,
+					ReceivedAt:        m.ReceivedAt,
+					IsRead:            m.IsRead,
+					HasEASIdentity:    easID != "",
 				})
 			}
 		} else {
@@ -1752,7 +1756,7 @@ func (s *MailStore) ListMessages(q MessageListQuery) ([]MessageSummary, error) {
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id
@@ -1839,7 +1843,7 @@ func readMessageSummary(q mailReader, messageID string) (MessageSummary, error) 
 SELECT id, account_id, folder_id, remote_id, eas_remote_id, conversation_id, conversation_guid, internet_message_id,
 	subject, sender_name, sender_email, to_json, cc_json, received_at,
 	body_preview, is_read, has_attachments, local_starred, flag_status, importance, last_verb, categories_json, meeting_json, local_archived,
-	local_snoozed_until, body_cached, (eas_remote_id != '') AS has_eas_identity, read_state_revision, source
+	local_snoozed_until, local_snoozed_set_at, body_cached, (eas_remote_id != '') AS has_eas_identity, read_state_revision, source
 FROM messages WHERE id = ?`, messageID)
 	var m MessageSummary
 	var toJSON, ccJSON, catsJSON, meetingJSON, source string
@@ -1847,7 +1851,7 @@ FROM messages WHERE id = ?`, messageID)
 	if err := row.Scan(
 		&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
 		&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
-		&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &hasEASIdentity, &m.ReadStateRevision, &source,
+		&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &m.LocalSnoozedSetAt, &bodyCached, &hasEASIdentity, &m.ReadStateRevision, &source,
 	); err != nil {
 		return MessageSummary{}, err
 	}
