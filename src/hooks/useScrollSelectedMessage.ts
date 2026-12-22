@@ -7,9 +7,11 @@ export function useScrollSelectedMessage(selectedMessageId: string | null, scrol
     let cancelled = false;
     const scroll = () => {
       if (cancelled) return false;
-      const el = document.querySelector<HTMLElement>(
-        `[data-msg-id="${CSS.escape(selectedMessageId)}"]`
-      );
+      const escapedId = CSS.escape(selectedMessageId);
+      const el =
+        document.querySelector<HTMLElement>(`[data-msg-id="${escapedId}"]`) ??
+        // 折叠组内选中的非最新邮件不可见时，滚动到该会话代表行。
+        document.querySelector<HTMLElement>(`[data-scroll-msg-id="${escapedId}"]`);
       if (!el) return false;
       el.scrollIntoView({ block: 'nearest' });
       return true;

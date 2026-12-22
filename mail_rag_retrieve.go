@@ -17,7 +17,7 @@ const (
 	ftsMaxQueryTokens       = 16
 )
 
-// MailRetrievalCandidate 表示本地双路混合召回的一条候选中邮。
+// MailRetrievalCandidate 表示本地双路混合召回的一条候选邮件。
 type MailRetrievalCandidate struct {
 	Message      MessageSummary `json:"message"`
 	Score        float64        `json:"score"`
@@ -36,6 +36,7 @@ type retrievalCandidate struct {
 	msg           MessageSummary
 	bodyText      string
 	sensitiveFlag bool
+	isVIP         bool
 	matchFTS      bool
 	matchMetadata bool
 	ftsRank       float64
@@ -47,7 +48,7 @@ const retrievalMessageColumns = `
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
 	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source,
-	COALESCE(b.body_text, ''), COALESCE(am.sensitive_hr, 0)`
+	COALESCE(b.body_text, ''), COALESCE(am.sensitive_hr, 0), COALESCE(am.decision_source, '')`
 
 // RetrieveLocalMailCandidates 执行纯本地双路混合召回：
 //  1. 路径 1：FTS5 精确词元召回（仅 ASCII/数字、长度 ≥ 2 的安全词元，bm25 得分）；
@@ -165,7 +166,7 @@ JOIN accounts a ON a.id = m.account_id`
 func scanRetrievalRows(rows *sql.Rows, withFTS bool, out map[string]*retrievalCandidate) error {
 	for rows.Next() {
 		var c retrievalCandidate
-		var toJSON, ccJSON, catsJSON, meetingJSON, source string
+		var toJSON, ccJSON, catsJSON, meetingJSON, source, decisionSource string
 		var isRead, hasAtt, starred, archived, bodyCached, hasEASIdentity, sensitive int
 		dest := []any{
 			&c.msg.ID, &c.msg.AccountID, &c.msg.FolderID, &c.msg.RemoteID, &c.msg.EASRemoteID,
@@ -173,7 +174,7 @@ func scanRetrievalRows(rows *sql.Rows, withFTS bool, out map[string]*retrievalCa
 			&c.msg.Subject, &c.msg.SenderName, &c.msg.SenderEmail, &toJSON, &ccJSON, &c.msg.ReceivedAt,
 			&c.msg.BodyPreview, &isRead, &hasAtt, &starred, &c.msg.FlagStatus, &c.msg.Importance, &c.msg.LastVerb,
 			&catsJSON, &meetingJSON, &archived, &c.msg.LocalSnoozedUntil, &bodyCached, &hasEASIdentity,
-			&c.msg.ReadStateRevision, &source, &c.bodyText, &sensitive,
+			&c.msg.ReadStateRevision, &source, &c.bodyText, &sensitive, &decisionSource,
 		}
 		var rank float64
 		if withFTS {
@@ -183,6 +184,7 @@ func scanRetrievalRows(rows *sql.Rows, withFTS bool, out map[string]*retrievalCa
 			return err
 		}
 		c.sensitiveFlag = sensitive != 0
+		c.isVIP = decisionSource == DecisionSourceRuleVIP
 		_ = json.Unmarshal([]byte(toJSON), &c.msg.To)
 		_ = json.Unmarshal([]byte(ccJSON), &c.msg.Cc)
 		_ = json.Unmarshal([]byte(catsJSON), &c.msg.Categories)
@@ -256,8 +258,8 @@ func retrievalCandidateScore(c *retrievalCandidate, parsed StructuredQuery, now 
 			score += 0.8
 		}
 	}
-	if c.msg.LocalStarred {
-		// VIP 规则（PR-S3-1）落地后与星标共用同一状态加分口径。
+	if c.msg.LocalStarred || c.isVIP {
+		// 星标与本机 VIP 规则共用同一状态加分口径。
 		score += 0.5
 	}
 	return score

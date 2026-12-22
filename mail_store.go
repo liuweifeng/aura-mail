@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	meeting_json TEXT NOT NULL DEFAULT '',
 	local_archived INTEGER NOT NULL DEFAULT 0,
 	local_snoozed_until TEXT NOT NULL DEFAULT '',
+	local_snoozed_set_at INTEGER NOT NULL DEFAULT 0,
 	body_cached INTEGER NOT NULL DEFAULT 0,
 	is_automated INTEGER NOT NULL DEFAULT 0,
 	source TEXT NOT NULL DEFAULT 'local',
@@ -259,8 +260,28 @@ CREATE TABLE IF NOT EXISTS message_ai_meta (
 	summary_model TEXT NOT NULL DEFAULT '',
 	decided_at INTEGER NOT NULL DEFAULT 0,
 	summarized_at INTEGER NOT NULL DEFAULT 0,
+	decision_source TEXT NOT NULL DEFAULT '',
+	matched_rule_id TEXT NOT NULL DEFAULT '',
 	FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS classification_rules (
+	id TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL DEFAULT '',
+	match_type TEXT NOT NULL,
+	match_value TEXT NOT NULL,
+	action_category TEXT NOT NULL,
+	is_vip INTEGER NOT NULL DEFAULT 0,
+	priority_override TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 1,
+	note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL,
+	UNIQUE(account_id, match_type, match_value)
+);
+
+CREATE INDEX IF NOT EXISTS idx_classification_rules_lookup
+	ON classification_rules(enabled, match_type, match_value);
 
 CREATE TABLE IF NOT EXISTS pending_status_writes (
 	message_id TEXT NOT NULL,
@@ -334,6 +355,15 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 	if err := ensureTableColumn(s.db, "accounts", "mcp_accessible", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
+	if err := ensureTableColumn(s.db, "message_ai_meta", "decision_source", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "message_ai_meta", "matched_rule_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_message_ai_meta_decision_source ON message_ai_meta(decision_source)`); err != nil {
+		return fmt.Errorf("创建消息分类来源索引失败：%w", err)
+	}
 	if err := ensureTableColumn(s.db, "local_drafts", "source", "TEXT NOT NULL DEFAULT 'user'"); err != nil {
 		return err
 	}
@@ -378,6 +408,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 		return err
 	}
 	if err := ensureTableColumn(s.db, "folders", "server_unread_count", "INTEGER NOT NULL DEFAULT -1"); err != nil {
+		return err
+	}
+	// 稍后处理：旧库增量补列 + 部分索引 + 一次性 RFC3339 规范化迁移（幂等）
+	if err := ensureTableColumn(s.db, "messages", "local_snoozed_until", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "local_snoozed_set_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_snoozed_due
+	ON messages(local_snoozed_until)
+	WHERE local_snoozed_until != '' AND local_archived = 0`); err != nil {
+		return fmt.Errorf("创建稍后处理部分索引失败：%w", err)
+	}
+	if err := s.migrateSnoozeUntilRFC3339(time.Now()); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`
@@ -828,7 +873,7 @@ func (s *MailStore) ListConversationMessages(accountID, conversationID string, p
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, f.folder_type
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, f.folder_type
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 WHERE m.account_id = ? AND (m.conversation_guid = ? OR m.conversation_id = ?)
@@ -839,7 +884,7 @@ LIMIT 40`, accountID, convGUID, conversationID)
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, f.folder_type
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, f.folder_type
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 WHERE m.account_id = ? AND m.conversation_id = ?
@@ -863,7 +908,7 @@ LIMIT 40`, accountID, conversationID)
 		if err := rows.Scan(
 			&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
 			&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
-			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &folderType,
+			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &m.LocalSnoozedSetAt, &bodyCached, &folderType,
 		); err != nil {
 			return nil, err
 		}
@@ -1007,7 +1052,7 @@ func (s *MailStore) ListUnarchivedSystemTodos(accountID string, limit int) ([]Me
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id
@@ -1064,6 +1109,49 @@ func (s *MailStore) SaveSyncSettings(settings SyncSettings) (SyncSettings, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err = s.db.Exec(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('sync_settings', ?)`, string(raw))
+	return settings, err
+}
+
+func defaultSendSettings() SendSettings {
+	return SendSettings{
+		UndoSendSeconds:        8,
+		WarnMissingAttachment:  true,
+		WarnExternalRecipients: true,
+	}
+}
+
+// normalizeSendSettings 仅允许 0（关闭）/5/8/10 秒缓冲，异常值统一回落默认 8 秒。
+func normalizeSendSettings(settings SendSettings) SendSettings {
+	switch settings.UndoSendSeconds {
+	case 0, 5, 8, 10:
+	default:
+		settings.UndoSendSeconds = 8
+	}
+	return settings
+}
+
+// GetSendSettings 读取发信前防呆与延迟发送缓冲偏好（默认 8 秒缓冲 + 两类提醒均开启）。
+func (s *MailStore) GetSendSettings() SendSettings {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	settings := defaultSendSettings()
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'send_settings'`).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &settings)
+	}
+	return normalizeSendSettings(settings)
+}
+
+// SaveSendSettings 持久化发信前防呆与延迟发送缓冲偏好。
+func (s *MailStore) SaveSendSettings(settings SendSettings) (SendSettings, error) {
+	settings = normalizeSendSettings(settings)
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return settings, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('send_settings', ?)`, string(raw))
 	return settings, err
 }
 

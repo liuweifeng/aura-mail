@@ -63,10 +63,17 @@ export async function loadWorkspaceSnapshot(): Promise<WorkspaceSnapshot | null>
   try {
     const parsed: unknown = JSON.parse(raw);
     const snapshot = normalizeWorkspaceSnapshot(parsed);
-    if (!snapshot) {
-      throw new Error('workspace snapshot has an unsupported shape');
+    if (snapshot) return snapshot;
+    // workspace.json 可能只保存了轻量偏好（如 threadGrouping），尚无旧版全量快照字段。
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      !hasLegacySnapshotFields(parsed as Record<string, unknown>)
+    ) {
+      return null;
     }
-    return snapshot;
+    throw new Error('workspace snapshot has an unsupported shape');
   } catch (error) {
     if (error instanceof Error) throw error;
     throw new Error('workspace snapshot is invalid');
@@ -93,6 +100,23 @@ export async function saveThreadGroupingPreference(enabled: boolean): Promise<vo
     raw = null;
   }
   await writeWorkspaceRaw(mergeThreadGroupingPreference(raw, enabled));
+}
+
+function hasLegacySnapshotFields(value: Record<string, unknown>): boolean {
+  return [
+    'version',
+    'activeView',
+    'activeAccountId',
+    'accounts',
+    'emails',
+    'noiseGroups',
+    'providers',
+    'routing',
+    'privacy',
+    'preferences',
+    'mcpConfig',
+    'mcpLogs',
+  ].some((key) => key in value);
 }
 
 function normalizeWorkspaceSnapshot(value: unknown): WorkspaceSnapshot | null {

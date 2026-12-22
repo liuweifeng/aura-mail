@@ -45,13 +45,6 @@ func (s *MailStore) SetLocalArchived(messageID string, archived bool) error {
 	return err
 }
 
-func (s *MailStore) SetLocalSnoozed(messageID string, until string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.Exec(`UPDATE messages SET local_snoozed_until = ? WHERE id = ?`, until, messageID)
-	return err
-}
-
 func (s *MailStore) MarkLocalRead(messageID string, isRead bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -557,7 +550,7 @@ func (s *MailStore) SearchLocalStructured(accountID, query string, limit int) (L
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source
 FROM messages m`
 	if accountID != "" && accountID != "all" {
 		args := make([]any, 0, 2+len(matchArgs))
@@ -659,7 +652,7 @@ func (s *MailStore) SearchLocalForMCP(accountID, query string, limit int) ([]Mes
 SELECT DISTINCT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision, m.source
 FROM messages m
 JOIN accounts a ON a.id = m.account_id
 LEFT JOIN message_bodies b ON b.message_id = m.id
@@ -705,7 +698,7 @@ func (s *MailStore) scanSearchRows(rows *sql.Rows) ([]MessageSummary, error) {
 		if err := rows.Scan(
 			&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
 			&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
-			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &hasEASIdentity, &m.ReadStateRevision, &source,
+			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &m.LocalSnoozedSetAt, &bodyCached, &hasEASIdentity, &m.ReadStateRevision, &source,
 		); err != nil {
 			return nil, err
 		}

@@ -16,6 +16,7 @@ import {
   ReadStateCommit,
   CacheStats,
   CategoryPreset,
+  ClassificationRule,
   ConfigureEASFallbackInput,
   ContactProfile,
   ContactSuggestion,
@@ -58,9 +59,13 @@ import {
   ReplyMailInput,
   RespondMeetingInput,
   SaveAIConfigInput,
+  SaveClassificationRuleInput,
+  SaveRuleResult,
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendSettings,
+  SnoozeWokenPayload,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -87,6 +92,7 @@ export type {
   BatchReadInput,
   CacheStats,
   CategoryPreset,
+  ClassificationRule,
   ConfigureEASFallbackInput,
   ContactProfile,
   ContactSuggestion,
@@ -127,9 +133,13 @@ export type {
   ReplyMailInput,
   RespondMeetingInput,
   SaveAIConfigInput,
+  SaveClassificationRuleInput,
+  SaveRuleResult,
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendSettings,
+  SnoozeWokenPayload,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -466,6 +476,31 @@ export const mailClient = {
     return MailService.analyzeMessagesSystemOne(accountId, messageIds, force);
   },
 
+  async listClassificationRules(accountId = 'all'): Promise<ClassificationRule[]> {
+    if (!isMyGo()) return [];
+    return MailService.listClassificationRules(accountId);
+  },
+
+  async saveClassificationRule(input: SaveClassificationRuleInput): Promise<SaveRuleResult> {
+    if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中管理分类规则');
+    return MailService.saveClassificationRule(input);
+  },
+
+  async deleteClassificationRule(ruleId: string, restoreMetas: MessageAIMeta[] = []): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.deleteClassificationRule(ruleId, restoreMetas);
+  },
+
+  async toggleClassificationRule(ruleId: string, enabled: boolean): Promise<void> {
+    if (!isMyGo()) return;
+    return MailService.toggleClassificationRule(ruleId, enabled);
+  },
+
+  async reapplyClassificationRules(accountId = 'all'): Promise<number> {
+    if (!isMyGo()) return 0;
+    return MailService.reapplyClassificationRules(accountId);
+  },
+
   async summarizeMessageWithAI(messageId: string, force = false): Promise<MessageAIMeta> {
     if (!isMyGo()) throw new Error('请在 Aura Mail 桌面客户端中使用 AI 摘要');
     return MailService.summarizeMessageWithAI(messageId, force);
@@ -605,6 +640,18 @@ export const mailClient = {
     return MailService.updateSyncSettings(settings);
   },
 
+  async getSendSettings(): Promise<SendSettings> {
+    if (!isMyGo()) {
+      return { undoSendSeconds: 8, warnMissingAttachment: true, warnExternalRecipients: true };
+    }
+    return MailService.getSendSettings();
+  },
+
+  async updateSendSettings(settings: SendSettings): Promise<SendSettings> {
+    if (!isMyGo()) return settings;
+    return MailService.updateSendSettings(settings);
+  },
+
   async suggestContacts(accountId: string, query: string): Promise<ContactSuggestion[]> {
     if (!isMyGo()) return [];
     return MailService.suggestContacts(accountId, query);
@@ -654,6 +701,11 @@ export const mailClient = {
   onMailUpdated(listener: (reason: string) => void): () => void {
     if (!isMyGo()) return () => {};
     return events.mailUpdated.on(listener);
+  },
+
+  onSnoozeWoken(listener: (payload: SnoozeWokenPayload) => void): () => void {
+    if (!isMyGo()) return () => {};
+    return events.mailSnoozeWoken.on(listener);
   },
 
   onNotificationClick(listener: (messageId: string) => void): () => void {

@@ -6,9 +6,10 @@ import { createPortal } from 'react-dom';
  * 顶层挂载点，不再使用局部 z-40/z-50，避免与侧栏 / 主内容区各自的层叠上下文混比而被遮挡或裁剪。
  *
  * 层级（高 → 低）：
- *   toast(1400) > contextMenu(1300) > dropdown/popover(1250) > modal(1200)
+ *   toast(1400) > contextMenu(1300) > confirm(1260) > dropdown/popover(1250) > modal(1200)
  *   > 应用级提示条(1000) > 行内局部小提示(200)
  * - dropdown/popover 必须高于 modal：收件人自动补全建议等会出现在撰写窗口等模态框内；
+ * - confirm 高于 dropdown/popover：模态框内的二次确认浮层（如发信前防呆）必须压过自动补全等浮层；
  * - contextMenu 高于普通下拉/popover；
  * - toast 高于全部：即使模态框打开，操作反馈也必须可见。
  */
@@ -21,6 +22,8 @@ export const Z_LAYER = {
   modal: 1200,
   /** 下拉菜单 / 自动补全建议 / 轻量 popover（允许出现在模态框内） */
   dropdown: 1250,
+  /** 模态框内的二次确认浮层（如发信前防呆确认），必须高于普通模态框与其内部下拉建议 */
+  confirm: 1260,
   /** 右键上下文菜单 */
   contextMenu: 1300,
   /** Toast 轻提示 */

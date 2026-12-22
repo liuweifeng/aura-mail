@@ -175,3 +175,26 @@ func TestListMessagesQuickFiltersCombineWithViewsAndAccounts(t *testing.T) {
 		listMessageIDs(t, store, MessageListQuery{AccountID: "all", View: "inbox", UnreadOnly: true, HasAttachmentsOnly: true, StarredOnly: true}),
 		[]string{"m-unread-att-star", "m-other-unread-att-star"})
 }
+
+func TestListMessagesQuickFiltersWithPaginationAndStarredView(t *testing.T) {
+	store := newSearchTestStore(t)
+	seedListFilterFixture(t, store)
+
+	firstPage := listMessageIDs(t, store, MessageListQuery{
+		AccountID: "acc-search", View: "inbox", HasAttachmentsOnly: true, Limit: 1, Offset: 0,
+	})
+	assertMessageIDs(t, "筛选后分页第一页", firstPage, []string{"m-unread-att-star"})
+
+	secondPage := listMessageIDs(t, store, MessageListQuery{
+		AccountID: "acc-search", View: "inbox", HasAttachmentsOnly: true, Limit: 1, Offset: 1,
+	})
+	assertMessageIDs(t, "筛选后分页第二页", secondPage, []string{"m-read-att"})
+
+	assertMessageIDs(t, "星标视图 + 未读",
+		listMessageIDs(t, store, MessageListQuery{AccountID: "acc-search", View: "starred", UnreadOnly: true}),
+		[]string{"m-unread-att-star"})
+
+	assertMessageIDs(t, "星标视图 + 有附件",
+		listMessageIDs(t, store, MessageListQuery{AccountID: "acc-search", View: "starred", HasAttachmentsOnly: true}),
+		[]string{"m-unread-att-star"})
+}

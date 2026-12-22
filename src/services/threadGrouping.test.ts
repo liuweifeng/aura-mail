@@ -11,7 +11,11 @@ import {
   hasActiveListFilters,
   hasClearableListFilters,
   isListFilterLocked,
+  resolveListFilters,
+  selectThreadRowRange,
+  threadRowMessageIds,
   toggleListFilter,
+  toggleThreadRowSelection,
   visibleRowIndexForMessage,
 } from './threadGrouping.ts';
 
@@ -91,6 +95,24 @@ describe('applyQuickFilters 与筛选组合', () => {
     );
     assert.equal(isListFilterLocked('starred', 'starred'), true);
     assert.equal(effectiveListFilters(EMPTY_LIST_FILTERS, 'inbox').unread, false);
+  });
+
+  it('搜索态是全局检索：不叠加未读/星标视图锁定芯片，且用户显式筛选可清除', () => {
+    // 在「未读邮件」视图搜索历史已读邮件时，不能被锁定的 unread 芯片静默筛空。
+    assert.equal(resolveListFilters(EMPTY_LIST_FILTERS, 'unread', false).unread, true);
+    assert.equal(resolveListFilters(EMPTY_LIST_FILTERS, 'unread', true).unread, false);
+    assert.equal(resolveListFilters(EMPTY_LIST_FILTERS, 'starred', true).starred, false);
+
+    // 搜索态不锁定视图维度，用户显式开启的芯片保留且可一键清除。
+    assert.equal(isListFilterLocked('unread', ''), false);
+    const explicit = resolveListFilters(
+      { unread: true, hasAttachments: false, starred: false },
+      'starred',
+      true
+    );
+    assert.equal(explicit.unread, true);
+    assert.equal(explicit.starred, false);
+    assert.equal(hasClearableListFilters(explicit, ''), true);
   });
 });
 
@@ -226,5 +248,62 @@ describe('flattenVisibleMessageIds 与屏幕可见行', () => {
     const collapsedRows = flattenVisibleThreadRows(groups, []);
     assert.equal(visibleRowIndexForMessage(collapsedRows, 't1-old'), 0);
     assert.equal(visibleRowIndexForMessage(collapsedRows, null), -1);
+  });
+});
+
+describe('折叠会话组的批量选择语义', () => {
+  const messages = [
+    msg({ id: 't1-new', conversationGuid: GUID_HEX, receivedAt: 4000 }),
+    msg({ id: 't1-mid', conversationGuid: GUID_HEX, receivedAt: 2500 }),
+    msg({ id: 't1-old', conversationGuid: GUID_HEX, receivedAt: 1000 }),
+    msg({ id: 's1', conversationId: 'imap:solo', receivedAt: 3000 }),
+  ];
+  const groups = groupMessagesByThread(messages);
+  const collapsedRows = flattenVisibleThreadRows(groups, []);
+  const expandedRows = flattenVisibleThreadRows(groups, [groups[0].key]);
+  const repRow = collapsedRows.find((row) => row.message.id === 't1-new')!;
+
+  it('⌘/Ctrl 点击折叠代表行选择/取消整组，部分已选时补齐整组', () => {
+    assert.deepEqual(threadRowMessageIds(repRow).sort(), ['t1-mid', 't1-new', 't1-old']);
+    assert.deepEqual(toggleThreadRowSelection([], repRow).sort(), ['t1-mid', 't1-new', 't1-old']);
+    assert.deepEqual(
+      toggleThreadRowSelection(['t1-old'], repRow).sort(),
+      ['t1-mid', 't1-new', 't1-old']
+    );
+    assert.deepEqual(toggleThreadRowSelection(['t1-new', 't1-mid', 't1-old'], repRow), []);
+  });
+
+  it('单独行与展开成员行只切换自身', () => {
+    const soloRow = collapsedRows.find((row) => row.message.id === 's1')!;
+    assert.deepEqual(threadRowMessageIds(soloRow), ['s1']);
+    assert.deepEqual(toggleThreadRowSelection([], soloRow), ['s1']);
+    const memberRow = expandedRows.find((row) => row.message.id === 't1-mid')!;
+    assert.deepEqual(threadRowMessageIds(memberRow), ['t1-mid']);
+    assert.deepEqual(toggleThreadRowSelection([], memberRow), ['t1-mid']);
+  });
+
+  it('Shift 区间连选会展开区间内折叠组的全部成员，且不波及区间外会话', () => {
+    assert.deepEqual(
+      selectThreadRowRange([], collapsedRows, 't1-new', 's1')?.sort(),
+      ['s1', 't1-mid', 't1-new', 't1-old']
+    );
+    assert.deepEqual(
+      selectThreadRowRange([], collapsedRows, 's1', 't1-new')?.sort(),
+      ['s1', 't1-mid', 't1-new', 't1-old']
+    );
+    assert.deepEqual(selectThreadRowRange([], collapsedRows, 's1', 's1'), ['s1']);
+  });
+
+  it('Shift 区间在展开态按屏幕可见行计入，不回卷隐藏成员', () => {
+    // 展开后行序：t1-new、t1-mid、t1-old、s1
+    assert.deepEqual(
+      selectThreadRowRange([], expandedRows, 't1-mid', 't1-old'),
+      ['t1-mid', 't1-old']
+    );
+    assert.deepEqual(
+      selectThreadRowRange(['external'], expandedRows, 't1-old', 's1')?.sort(),
+      ['external', 's1', 't1-old']
+    );
+    assert.equal(selectThreadRowRange([], collapsedRows, 'missing', 's1'), null);
   });
 });

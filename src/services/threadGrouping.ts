@@ -64,6 +64,18 @@ export function effectiveListFilters(filters: ListFilters, view: string): ListFi
   return filters;
 }
 
+/**
+ * 全局搜索是跨视图检索，不能叠加「未读 / 星标视图」的锁定芯片，否则用户搜索历史已读邮件
+ * 会被静默筛空；搜索态只保留用户自己显式开启的快捷筛选，退出搜索后再恢复视图锁定。
+ */
+export function resolveListFilters(
+  filters: ListFilters,
+  view: string,
+  searchActive: boolean
+): ListFilters {
+  return searchActive ? { ...filters } : effectiveListFilters(filters, view);
+}
+
 /** 当前视图锁定、用户不能通过点击取消的芯片。 */
 export function isListFilterLocked(key: ListFilterKey, view: string): boolean {
   return (key === 'unread' && view === 'unread') || (key === 'starred' && view === 'starred');
@@ -256,4 +268,53 @@ export function visibleRowIndexForMessage<T extends QuickFilterableMessage>(
   return rows.findIndex(
     (row) => row.isRepresentative && row.group.messageIds.includes(messageId)
   );
+}
+
+/**
+ * 一行在批量选择语义下对应的全部 message ID：
+ * 折叠的多成员会话组代表行展开为整组 ID；展开态成员行与普通单独行只返回自身。
+ */
+export function threadRowMessageIds<T extends QuickFilterableMessage>(
+  row: ThreadRow<T>
+): string[] {
+  if (row.isRepresentative && row.collapsed && row.group.memberCount > 1) {
+    return [...row.group.messageIds];
+  }
+  return [row.message.id];
+}
+
+/** ⌘/Ctrl 点击一行：整组全选时取消整组，否则补齐整组（单封行即普通切换）。 */
+export function toggleThreadRowSelection<T extends QuickFilterableMessage>(
+  checkedIds: readonly string[],
+  row: ThreadRow<T>
+): string[] {
+  const next = new Set(checkedIds);
+  const ids = threadRowMessageIds(row);
+  const allChecked = ids.every((id) => next.has(id));
+  for (const id of ids) {
+    if (allChecked) next.delete(id);
+    else next.add(id);
+  }
+  return Array.from(next);
+}
+
+/**
+ * Shift 区间连选：区间内每个折叠组都按整组 ID 计入，展开成员与单独行按自身计入，
+ * 确保勾选框、批量计数与批量操作看到的是同一批邮件。
+ */
+export function selectThreadRowRange<T extends QuickFilterableMessage>(
+  checkedIds: readonly string[],
+  rows: readonly ThreadRow<T>[],
+  anchorMessageId: string,
+  targetMessageId: string
+): string[] | null {
+  const start = rows.findIndex((row) => row.message.id === anchorMessageId);
+  const end = rows.findIndex((row) => row.message.id === targetMessageId);
+  if (start === -1 || end === -1) return null;
+  const [lo, hi] = start < end ? [start, end] : [end, start];
+  const next = new Set(checkedIds);
+  for (let i = lo; i <= hi; i += 1) {
+    for (const id of threadRowMessageIds(rows[i])) next.add(id);
+  }
+  return Array.from(next);
 }

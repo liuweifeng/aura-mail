@@ -1,6 +1,7 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import {
   Archive,
+  BellOff,
   Calendar,
   Check,
   CheckCircle2,
@@ -25,11 +26,13 @@ import {
   ShieldCheck,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   Account,
+  ClassificationRule,
   Folder,
   formatMailTime,
   getCategoryChipStyle,
@@ -39,6 +42,13 @@ import {
   MessageSummary,
   SearchResult,
 } from '../services/mailClient';
+import {
+  aiIntentBadgeClass,
+  aiClassificationTitle,
+  correctionScopeAvailable,
+  isFoldActiveForMessage,
+  isVipActiveForMessage,
+} from '../services/classificationRules';
 import { useContactProfiles } from '../services/contactProfiles';
 import { searchBodyState, draftsForAccount, localDraftSelectionId } from '../services/listSelection';
 import {
@@ -51,13 +61,16 @@ import {
   isListFilterLocked,
   ListFilterKey,
   ListFilters,
+  selectThreadRowRange,
   ThreadGroup,
+  toggleThreadRowSelection,
 } from '../services/threadGrouping';
 import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
 import { SidebarView } from './MailSidebar';
 import { ContextMenu, ContextMenuItem } from './ContextMenu';
 import { closeAllFloatingLayers } from './FloatingLayer';
 import { copyTextToClipboard } from '../utils/clipboard';
+import { formatSnoozeLabel } from '../services/snoozePresets';
 
 interface MailListPaneProps {
   activeView: SidebarView;
@@ -94,7 +107,7 @@ interface MailListPaneProps {
   onToggleStar: (messageId: string) => void;
   onToggleRead: (messageId: string, isRead: boolean) => void;
   onArchiveLocal: (messageId: string, archived: boolean) => void;
-  onSnoozeLocal: (messageId: string) => void;
+  onOpenSnoozePicker: (messageId: string, anchorRect?: DOMRect) => void;
   onRequestDelete: (msgs: MessageSummary[]) => void;
   onRequestMove: (msgs: MessageSummary[]) => void;
   onBatchSetRead: (ids: string[], isRead: boolean) => void;
@@ -111,6 +124,10 @@ interface MailListPaneProps {
   onBatchArchiveLocal?: (ids: string[], archived: boolean) => void;
   onPrintMessage?: (msg: MessageSummary) => void;
   onToast?: (msg: string) => void;
+  classificationRules?: ClassificationRule[];
+  onToggleVip?: (msg: MessageSummary) => void;
+  onToggleFold?: (msg: MessageSummary, matchType: 'sender_email' | 'sender_domain') => void;
+  onCorrectClassification?: (msg: MessageSummary) => void;
 }
 
 const VIEW_LABELS: Record<SidebarView, string> = {
@@ -159,7 +176,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   onToggleStar,
   onToggleRead,
   onArchiveLocal,
-  onSnoozeLocal,
+  onOpenSnoozePicker,
   onRequestDelete,
   onRequestMove,
   onBatchSetRead,
@@ -176,6 +193,10 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   onBatchArchiveLocal,
   onPrintMessage,
   onToast,
+  classificationRules = [],
+  onToggleVip,
+  onToggleFold,
+  onCorrectClassification,
 }) => {
   const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -222,20 +243,27 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     : searchState === 'idle'
       ? messages
       : [];
+  const searchEngaged = searchState !== 'idle';
   const filterBarVisible =
-    isSearchMode || (activeView !== 'drafts' && activeView !== 'today');
+    searchEngaged || (activeView !== 'drafts' && activeView !== 'today');
   const groupingActive =
-    threadGrouping && !isSearchMode && activeView !== 'drafts' && activeView !== 'today';
+    threadGrouping && !searchEngaged && activeView !== 'drafts' && activeView !== 'today';
   const expandedSet = useMemo(() => new Set(expandedThreadKeys), [expandedThreadKeys]);
   const threadGroups = useMemo(
     () => (groupingActive ? groupMessagesByThread(visibleMessages) : []),
     [groupingActive, visibleMessages]
   );
+  const visibleRows = useMemo(
+    () => (groupingActive ? flattenVisibleThreadRows(threadGroups, expandedSet) : []),
+    [expandedSet, groupingActive, threadGroups]
+  );
   const visibleRowMessages: MessageSummary[] = useMemo(() => {
     if (!groupingActive) return visibleMessages;
-    return flattenVisibleThreadRows(threadGroups, expandedSet).map((row) => row.message);
-  }, [expandedSet, groupingActive, threadGroups, visibleMessages]);
-  const clearableFilters = hasClearableListFilters(listFilters, activeView);
+    return visibleRows.map((row) => row.message);
+  }, [groupingActive, visibleMessages, visibleRows]);
+  // 搜索是跨视图全局检索，筛选芯片不再被「未读 / 星标视图」锁死，用户随时可清除。
+  const filterLockView = searchEngaged ? '' : activeView;
+  const clearableFilters = hasClearableListFilters(listFilters, filterLockView);
   const scopedDrafts = draftsForAccount(activeAccountId, drafts, serverDrafts);
 
   const profileAccountId =
@@ -252,19 +280,38 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   const checkedMsgs = visibleMessages.filter((m) => checkedSet.has(m.id));
 
   const handleRowClick = (e: React.MouseEvent, msg: MessageSummary) => {
+    const row = groupingActive
+      ? visibleRows.find((candidate) => candidate.message.id === msg.id)
+      : undefined;
     // ⌘ / Ctrl 多选
     if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
-      const next = new Set(checkedMessageIds);
-      if (next.has(msg.id)) next.delete(msg.id);
-      else next.add(msg.id);
-      onCheckedChange(Array.from(next));
+      if (row) {
+        onCheckedChange(toggleThreadRowSelection(checkedMessageIds, row));
+      } else {
+        const next = new Set(checkedMessageIds);
+        if (next.has(msg.id)) next.delete(msg.id);
+        else next.add(msg.id);
+        onCheckedChange(Array.from(next));
+      }
       setLastAnchorId(msg.id);
       return;
     }
     // Shift 区间连选
     if (e.shiftKey && lastAnchorId) {
       e.preventDefault();
+      if (groupingActive) {
+        const rangeIds = selectThreadRowRange(
+          checkedMessageIds,
+          visibleRows,
+          lastAnchorId,
+          msg.id
+        );
+        if (rangeIds) {
+          onCheckedChange(rangeIds);
+          return;
+        }
+      }
       const start = visibleRowMessages.findIndex((m) => m.id === lastAnchorId);
       const end = visibleRowMessages.findIndex((m) => m.id === msg.id);
       if (start !== -1 && end !== -1) {
@@ -372,6 +419,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       <div
         key={msg.id}
         data-msg-id={msg.id}
+        data-scroll-msg-id={collapsed && group ? (selectedMessageId ?? undefined) : undefined}
         draggable
         onDragStart={(e) => handleDragStart(e, msg)}
         onClick={(e) => handleRowClick(e, msg)}
@@ -390,7 +438,10 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             targetMsgs: targets,
             primary: msg,
             group:
-              threadGroup && threadGroup.memberCount > 1 && targets.length === 1
+              threadGroup &&
+              threadGroup.memberCount > 1 &&
+              targets.length === 1 &&
+              !expandedSet.has(threadGroup.key)
                 ? { key: threadGroup.key, members: threadGroup.members }
                 : undefined,
           });
@@ -597,6 +648,17 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             <p className="line-clamp-1 text-[11.5px] text-zinc-500">
               {msg.ai?.oneLineAsk || msg.bodyPreview || '（无预览文本，点击按需拉取正文）'}
             </p>
+            {activeView === 'snoozed' && msg.localSnoozedUntil && (
+              <span
+                title={`稍后至 ${formatSnoozeLabel(msg.localSnoozedUntil, new Date())}，到期自动移回收件箱`}
+                className="inline-flex h-4 shrink-0 items-center gap-1 rounded-full bg-amber-500/12 px-1.5 text-[10px] font-medium text-amber-700"
+              >
+                <Clock className="h-2.5 w-2.5 shrink-0" />
+                <span className="max-w-[104px] truncate">
+                  {formatSnoozeLabel(msg.localSnoozedUntil, new Date())}
+                </span>
+              </span>
+            )}
             <span
               title={msg.bodyCached ? '正文已缓存到本地，离线可读' : '打开时按需拉取正文（节省本地空间）'}
               className={`h-1.5 w-1.5 shrink-0 rounded-full ${
@@ -609,16 +671,8 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             <div className="mt-1 flex flex-wrap items-center gap-1">
               {msg.ai?.intentLabel && (
                 <span
-                  title={msg.ai.reason || `AI 智能分类（置信度 ${msg.ai.confidence ?? 0}%）`}
-                  className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
-                    msg.ai.intentLabel === '系统待办'
-                      ? 'bg-amber-500/12 text-amber-700'
-                      : msg.ai.category === 'action' && msg.ai.priority === 'high'
-                        ? 'bg-rose-500/12 text-rose-700'
-                        : msg.ai.category === 'action'
-                          ? 'bg-blue-500/12 text-blue-700'
-                          : 'bg-black/[0.045] text-zinc-500'
-                  }`}
+                  title={aiClassificationTitle(msg.ai, msg.ai.confidence)}
+                  className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${aiIntentBadgeClass(msg.ai)}`}
                 >
                   <Sparkles className="h-2.5 w-2.5 shrink-0" />
                   <span>{msg.ai.intentLabel}</span>
@@ -717,6 +771,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       ];
     }
     const accountWritable = accountCanServerWrite(primary.accountId);
+    const vipActive = isVipActiveForMessage(classificationRules, primary);
+    const foldSenderActive = isFoldActiveForMessage(classificationRules, primary, 'sender_email');
+    const foldDomainActive = isFoldActiveForMessage(classificationRules, primary, 'sender_domain');
+    const senderRuleAvailable = correctionScopeAvailable(primary, 'sender');
+    const domainRuleAvailable = correctionScopeAvailable(primary, 'domain');
     return [
       {
         id: 'open',
@@ -770,7 +829,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         label: '稍后处理',
         icon: <Clock className="h-3.5 w-3.5" />,
         shortcut: 'L',
-        onSelect: () => onSnoozeLocal(primary.id),
+        onSelect: () =>
+          onOpenSnoozePicker(
+            primary.id,
+            contextMenu ? new DOMRect(contextMenu.x, contextMenu.y, 0, 0) : undefined
+          ),
       },
       {
         id: 'archive',
@@ -810,6 +873,47 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             ];
             return items;
           })()
+        : []),
+      ...(onToggleVip || onToggleFold || onCorrectClassification
+        ? [{ id: 'classify-sep', separator: true }]
+        : []),
+      ...(onToggleVip
+        ? [
+            {
+              id: 'toggle-vip',
+              label: vipActive ? '取消 VIP' : '设为 VIP（始终待你行动）',
+              icon: <Star className={`h-3.5 w-3.5 ${vipActive ? 'fill-amber-400 text-amber-500' : ''}`} />,
+              onSelect: () => onToggleVip(primary),
+            },
+          ]
+        : []),
+      ...(onToggleFold
+        ? [
+            {
+              id: 'fold-sender',
+              label: foldSenderActive ? '取消折叠此发件人通知' : '始终折叠此发件人通知',
+              icon: <BellOff className="h-3.5 w-3.5" />,
+              disabled: !senderRuleAvailable,
+              onSelect: () => onToggleFold(primary, 'sender_email'),
+            },
+            {
+              id: 'fold-domain',
+              label: foldDomainActive ? '取消折叠此域名通知' : '始终折叠此域名通知',
+              icon: <BellOff className="h-3.5 w-3.5" />,
+              disabled: !domainRuleAvailable,
+              onSelect: () => onToggleFold(primary, 'sender_domain'),
+            },
+          ]
+        : []),
+      ...(onCorrectClassification
+        ? [
+            {
+              id: 'correct-classification',
+              label: '修正分类…',
+              icon: <Tag className="h-3.5 w-3.5" />,
+              onSelect: () => onCorrectClassification(primary),
+            },
+          ]
         : []),
       { id: 'sep-3', separator: true },
       {
@@ -905,14 +1009,20 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               ] as { key: ListFilterKey; label: string }[]
             ).map(({ key, label }) => {
               const active = listFilters[key];
-              const locked = isListFilterLocked(key, activeView);
+              const locked = isListFilterLocked(key, filterLockView);
               return (
                 <button
                   key={key}
                   type="button"
                   aria-pressed={active}
                   disabled={locked}
-                  title={locked ? `当前视图已按${label}筛选` : `按${label}筛选（可组合）`}
+                  title={
+                    locked
+                      ? `当前视图已按${label}筛选`
+                      : searchEngaged
+                        ? `按${label}筛选搜索结果（可组合）`
+                        : `按${label}筛选（可组合）`
+                  }
                   onClick={() => {
                     if (!locked) onToggleListFilter(key);
                   }}
@@ -937,7 +1047,7 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
               </button>
             )}
           </div>
-          {!isSearchMode && (
+          {!searchEngaged && (
             <button
               type="button"
               aria-pressed={threadGrouping}

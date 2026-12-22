@@ -99,8 +99,10 @@ type MessageSummary struct {
 	AI                *MessageAIMeta `json:"ai,omitempty"`         // 双层 AI 决策分类与摘要元数据
 	LocalArchived     bool           `json:"localArchived"`
 	LocalSnoozedUntil string         `json:"localSnoozedUntil,omitempty"`
-	BodyCached        bool           `json:"bodyCached"`
-	Source            string         `json:"source,omitempty"` // local | remote-search
+	// LocalSnoozedSetAt 记录设置稍后的本机时刻（Unix 毫秒），用于区分旧往来与稍后之后对方提前回复。
+	LocalSnoozedSetAt int64  `json:"localSnoozedSetAt,omitempty"`
+	BodyCached        bool   `json:"bodyCached"`
+	Source            string `json:"source,omitempty"` // local | remote-search
 	// HasEASIdentity 表示该本地行当前带有外网 EAS 身份（eas_remote_id 非空），仅内部同步逻辑使用，不暴露给前端。
 	HasEASIdentity bool `json:"-"`
 	// searchDistinguishedFolder 只在服务端标记 EWS 检索命中来自哪个 DistinguishedFolderId。
@@ -174,6 +176,13 @@ type MessageLocation struct {
 type SyncSettings struct {
 	AutoSyncMinutes     int  `json:"autoSyncMinutes"` // 0 表示关闭，默认 3 分钟
 	EnableNotifications bool `json:"enableNotifications"`
+}
+
+// SendSettings 控制发信前防呆与延迟发送缓冲偏好，持久化在 app_meta 的 send_settings 键。
+type SendSettings struct {
+	UndoSendSeconds        int  `json:"undoSendSeconds"`        // 0 关闭；允许 5 / 8（默认）/ 10
+	WarnMissingAttachment  bool `json:"warnMissingAttachment"`  // 正文提到附件但未附附件时提示
+	WarnExternalRecipients bool `json:"warnExternalRecipients"` // 收件人含外部域名时提示
 }
 
 // MenuBarSettings 控制 macOS 顶部菜单栏图标、数字徽标与后台常驻行为。

@@ -168,6 +168,7 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 		}
 		return incomplete
 	}
+	var newlyStored []MessageSummary
 	for _, f := range folders {
 		isPrimary := f.FolderType == "inbox" || f.FolderType == "sent" || f.FolderType == "drafts"
 		isEASInboxChild := viaEAS &&
@@ -182,16 +183,28 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 		}
 		pageAttempts[f.ID] = true
 		var persistErr error
+		knownIDs, _ := store.ListFolderRemoteIDs(f.ID)
 		page, pageViaEAS, pageErr := s.fetchFolderPageDualWithPersist(ctx, acc, secret, f, "", 50, func(fetched RemoteMessagePage, fetchedViaEAS bool) error {
 			if shouldUseDualMessageStore(acc, fetchedViaEAS) {
-				if err := store.UpsertMessageSummariesDual(fetched.Messages, fetchedViaEAS); err != nil {
+				inserted, err := store.UpsertMessageSummariesDualTracked(fetched.Messages, fetchedViaEAS)
+				if err != nil {
 					persistErr = err
 					return err
 				}
+				newlyStored = append(newlyStored, inserted...)
 			} else {
 				if err := store.UpsertMessageSummaries(fetched.Messages); err != nil {
 					persistErr = err
 					return err
+				}
+				for _, m := range fetched.Messages {
+					checkID := m.RemoteID
+					if fetchedViaEAS && m.EASRemoteID != "" {
+						checkID = m.EASRemoteID
+					}
+					if _, exists := knownIDs[checkID]; !exists {
+						newlyStored = append(newlyStored, m)
+					}
 				}
 			}
 			if fetchedViaEAS {
@@ -243,6 +256,7 @@ func (s *MailService) SyncAccount(ctx context.Context, accountID string) (SyncRe
 	emitSyncProgress(accountID, "done", msg)
 	s.RefreshDockBadge()
 	s.emitMailUpdated("sync")
+	s.wakeSnoozedByIncoming(newlyStored)
 	s.triggerAutoDecisionAsync(accountID)
 	return SyncResult{
 		AccountID:    accountID,

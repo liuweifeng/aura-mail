@@ -12,10 +12,13 @@ import {
   RefreshCw,
   Send,
   Sparkles,
+  Star,
+  Tag,
   Wand2,
 } from 'lucide-react';
 import {
   AIUnavailableState,
+  ClassificationRule,
   formatMailTime,
   mailClient,
   MenuBarActionItem,
@@ -24,6 +27,13 @@ import {
   TodayBriefingData,
   WaitingFollowUpItem,
 } from '../services/mailClient';
+import {
+  aiIntentBadgeClass,
+  aiClassificationTitle,
+  correctionScopeAvailable,
+  isFoldActiveForMessage,
+  isVipActiveForMessage,
+} from '../services/classificationRules';
 import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
 import { AIUnavailableHint } from './AIUnavailableHint';
 import {
@@ -66,9 +76,13 @@ interface TodayBriefingPaneProps {
   onRunTriage: (force?: boolean) => void;
   onRefresh: () => void;
   onArchiveLocal: (messageId: string) => void;
-  onSnoozeLocal: (messageId: string) => void;
+  onOpenSnoozePicker: (messageId: string, anchorRect?: DOMRect) => void;
   onArchiveGroup: (messageIds: string[]) => void;
   onComposeFollowUp: (item: WaitingFollowUpItem) => void;
+  classificationRules?: ClassificationRule[];
+  onToggleVip?: (msg: MessageSummary) => void;
+  onToggleFold?: (msg: MessageSummary, matchType: 'sender_email' | 'sender_domain') => void;
+  onCorrectClassification?: (msg: MessageSummary) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -93,9 +107,13 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   onRunTriage,
   onRefresh,
   onArchiveLocal,
-  onSnoozeLocal,
+  onOpenSnoozePicker,
   onArchiveGroup,
   onComposeFollowUp,
+  classificationRules = [],
+  onToggleVip,
+  onToggleFold,
+  onCorrectClassification,
   onNotify,
 }) => {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
@@ -264,6 +282,9 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
         <div className="space-y-1.5">
           {actionMsgs.map((msg) => {
             const selected = selectedMessageId === msg.id;
+            const vipActive = isVipActiveForMessage(classificationRules, msg);
+            const foldActive = isFoldActiveForMessage(classificationRules, msg, 'sender_email');
+            const senderRuleAvailable = correctionScopeAvailable(msg, 'sender');
             return (
               <div
                 key={msg.id}
@@ -282,13 +303,8 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     </span>
                     {msg.ai?.intentLabel && (
                       <span
-                        className={`shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
-                          msg.ai.intentLabel === '系统待办'
-                            ? 'bg-amber-500/12 text-amber-700'
-                            : msg.ai.priority === 'high'
-                              ? 'bg-rose-500/12 text-rose-700'
-                              : 'bg-blue-500/12 text-blue-700'
-                        }`}
+                        title={aiClassificationTitle(msg.ai, msg.ai.confidence)}
+                        className={`shrink-0 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${aiIntentBadgeClass(msg.ai)}`}
                       >
                         {msg.ai.intentLabel}
                       </span>
@@ -300,11 +316,51 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     </span>
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100"
+                      className="pointer-events-none absolute right-0 flex items-center gap-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100"
                     >
+                      {onToggleVip && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleVip(msg)}
+                          title={vipActive ? '取消 VIP' : '设为 VIP（始终待你行动）'}
+                          aria-label={vipActive ? '取消 VIP' : '设为 VIP'}
+                          className="rounded p-1 text-zinc-400 hover:bg-black/[0.06] hover:text-amber-600"
+                        >
+                          <Star className={`h-3.5 w-3.5 ${vipActive ? 'fill-amber-400 text-amber-500' : ''}`} />
+                        </button>
+                      )}
+                      {onToggleFold && (
+                        <button
+                          type="button"
+                          disabled={!senderRuleAvailable}
+                          onClick={() => onToggleFold(msg, 'sender_email')}
+                          title={
+                            senderRuleAvailable
+                              ? foldActive
+                                ? '取消折叠此发件人通知'
+                                : '始终折叠此发件人通知'
+                              : '发件人邮箱无效，无法按发件人设置规则'
+                          }
+                          aria-label={foldActive ? '取消折叠此发件人通知' : '始终折叠此发件人通知'}
+                          className="rounded p-1 text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-700 disabled:cursor-not-allowed disabled:opacity-30"
+                        >
+                          <BellOff className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {onCorrectClassification && (
+                        <button
+                          type="button"
+                          onClick={() => onCorrectClassification(msg)}
+                          title="修正分类…"
+                          aria-label="修正分类"
+                          className="rounded p-1 text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-700"
+                        >
+                          <Tag className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => onSnoozeLocal(msg.id)}
+                        onClick={() => onOpenSnoozePicker(msg.id)}
                         title="稍后处理"
                         aria-label="稍后处理"
                         className="rounded p-1 text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-700"
@@ -326,7 +382,10 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                 <div className="mt-0.5 truncate text-[12px] font-medium text-zinc-800">
                   {msg.subject}
                 </div>
-                <p className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500">
+                <p
+                  title={aiClassificationTitle(msg.ai, msg.ai?.confidence)}
+                  className="mt-0.5 line-clamp-1 text-[11px] text-zinc-500"
+                >
                   {msg.ai?.oneLineAsk || msg.ai?.reason || msg.bodyPreview}
                 </p>
               </div>
@@ -396,7 +455,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onSnoozeLocal(item.messageId!)}
+                          onClick={() => onOpenSnoozePicker(item.messageId!)}
                           title="稍后处理"
                           aria-label="稍后处理"
                           className="flex h-7 w-7 items-center justify-center rounded-lg border border-black/[0.06] bg-white text-zinc-400 transition hover:bg-amber-50 hover:text-amber-600"
