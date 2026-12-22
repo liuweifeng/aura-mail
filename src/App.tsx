@@ -46,6 +46,7 @@ import {
   SaveRuleResult,
   SearchResult,
   SendMailInput,
+  ThreadAISummary,
   TodayBriefingData,
   AIUnavailableState,
   WaitingFollowUpItem,
@@ -94,6 +95,10 @@ import {
   ClassificationCorrectionSubmit,
 } from './components/ClassificationCorrectionDialog';
 import { formatSnoozeLabel } from './services/snoozePresets';
+import {
+  shouldEnableThreadSummary,
+  threadSummaryThreadId,
+} from './services/threadSummary';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -229,6 +234,9 @@ export function App() {
   const [aiUnavailable, setAiUnavailable] = useState<AIUnavailableState | null>(null);
   const [aiRetrying, setAiRetrying] = useState(false);
   const [aiSummarizing, setAiSummarizing] = useState(false);
+  const [threadSummary, setThreadSummary] = useState<ThreadAISummary | null>(null);
+  const [threadSummaryLoading, setThreadSummaryLoading] = useState(false);
+  const [threadSummaryError, setThreadSummaryError] = useState<string | null>(null);
   const [mailTranslation, setMailTranslation] = useState<MailTranslation | null>(null);
   const [translationView, setTranslationView] = useState<'original' | 'translated'>('original');
   const [translatingIds, setTranslatingIds] = useState<string[]>([]);
@@ -258,6 +266,9 @@ export function App() {
   const translationCacheRef = useRef(new Map<string, MailTranslation>());
   const translatingIdsRef = useRef(new Set<string>());
   const messageDetailRef = useRef<MessageDetail | null>(null);
+  const threadSummarySeqRef = useRef(0);
+  const threadSummaryKeyRef = useRef('');
+  const threadSummaryInFlightRef = useRef<number | null>(null);
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
   const listLoadedKeyRef = useRef(listLoadedKey);
@@ -318,6 +329,39 @@ export function App() {
       cancelled = true;
     };
   }, [selectedSummary?.id]);
+
+  // 会话脉络缓存按当前选中邮件所属会话读取：同一会话内切换邮件不抖动、不重复请求；
+  // 仅在打开会话或切换会话时 0ms 纯本地读取，绝不自动调用模型。
+  const threadSummaryAccountId =
+    selectedSummary && selectedSummary.accountId
+      ? selectedSummary.accountId.trim()
+      : '';
+  const threadSummaryConversationId =
+    selectedSummary
+      ? threadSummaryThreadId(selectedSummary)
+      : '';
+  const threadSummaryScopeKey =
+    threadSummaryAccountId && threadSummaryConversationId
+      ? `${threadSummaryAccountId}:${threadSummaryConversationId}`
+      : '';
+  useEffect(() => {
+    const seq = ++threadSummarySeqRef.current;
+    threadSummaryKeyRef.current = threadSummaryScopeKey;
+    setThreadSummary(null);
+    setThreadSummaryError(null);
+    setThreadSummaryLoading(false);
+    if (!threadSummaryScopeKey || !isDesktopRuntime()) return;
+    void mailClient
+      .getCachedThreadSummary(threadSummaryAccountId, threadSummaryConversationId)
+      .then((cached) => {
+        if (threadSummarySeqRef.current !== seq) return;
+        setThreadSummary(cached);
+      })
+      .catch(() => {
+        if (threadSummarySeqRef.current !== seq) return;
+        setThreadSummary(null);
+      });
+  }, [threadSummaryScopeKey, threadSummaryAccountId, threadSummaryConversationId]);
 
   const scopeKey = listSelectionKey({
     accountId: activeAccountId,
@@ -2399,6 +2443,54 @@ export function App() {
     [aiSummarizing, showToast]
   );
 
+  const handleSummarizeThread = useCallback(async (force = false) => {
+    const detail = messageDetailRef.current;
+    if (!detail || !shouldEnableThreadSummary(detail.threadMessages)) return;
+    const accountId = (detail.accountId || '').trim();
+    const conversationId = threadSummaryThreadId(detail);
+    if (!accountId || !conversationId) return;
+    const scope = `${accountId}:${conversationId}`;
+    const seq = threadSummarySeqRef.current;
+    if (threadSummaryInFlightRef.current === seq) return;
+    threadSummaryInFlightRef.current = seq;
+    setThreadSummaryError(null);
+    setThreadSummaryLoading(true);
+    try {
+      const result = await mailClient.summarizeThreadWithAI(detail.id, force);
+      if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
+      setThreadSummary(result);
+    } catch (err) {
+      if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
+      setThreadSummaryError(
+        err instanceof Error ? err.message : '整条会话脉络梳理失败，请稍后重试'
+      );
+    } finally {
+      if (threadSummaryInFlightRef.current === seq) {
+        threadSummaryInFlightRef.current = null;
+      }
+      if (threadSummarySeqRef.current === seq) {
+        setThreadSummaryLoading(false);
+      }
+    }
+  }, []);
+
+  const handleDraftThreadAction = useCallback(
+    async (messageId: string, draftSeed: string) => {
+      const targetId = (messageId || messageDetailRef.current?.id || '').trim();
+      if (!targetId) return;
+      try {
+        let target = messageDetailRef.current;
+        if (!target || target.id !== targetId) {
+          target = await mailClient.getMessageDetail(targetId);
+        }
+        handleOpenReply(target, false, draftSeed);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '加载该邮件失败，无法起草回复');
+      }
+    },
+    [handleOpenReply, showToast]
+  );
+
   const handleTranslate = useCallback(
     async (messageId: string, force = false) => {
       // 按邮件分别记录进行中的请求。A 还在翻译时，B 的点击要发出；同一封不要重复发。
@@ -3357,6 +3449,13 @@ export function App() {
             onForward={(detail) => handleOpenForward(detail)}
             onSummarizeAI={handleSummarizeAI}
             aiSummarizing={aiSummarizing}
+            threadSummary={threadSummary}
+            threadSummaryLoading={threadSummaryLoading}
+            threadSummaryError={threadSummaryError}
+            onSummarizeThread={(force) => void handleSummarizeThread(force)}
+            onDraftThreadAction={(messageId, draftSeed) =>
+              void handleDraftThreadAction(messageId, draftSeed)
+            }
             translation={mailTranslation}
             translationView={translationView}
             translating={translatingIds.includes(selectedSummary?.id ?? '')}

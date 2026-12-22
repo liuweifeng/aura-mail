@@ -922,6 +922,12 @@ export interface StructuredQuery {
   warnings?: string[];
 }
 
+/** SummarizeThreadInput 是显式触发整条会话脉络梳理的输入；绝不随后台轮询自动调用模型。 */
+export interface SummarizeThreadInput {
+  messageId: string;
+  force: boolean;
+}
+
 /** SyncProgressEvent 用于通过 MyGo Event 向前端推送同步进度。 */
 export interface SyncProgressEvent {
   accountId: string;
@@ -944,6 +950,38 @@ export interface SyncSettings {
   /** 0 表示关闭，默认 3 分钟 */
   autoSyncMinutes: number;
   enableNotifications: boolean;
+}
+
+/** ThreadAISummary 是整条往来会话的 AI 脉络梳理结果（按账号与会话指纹缓存，绝不自动触发模型）。 */
+export interface ThreadAISummary {
+  accountId: string;
+  threadKey: string;
+  fingerprint: string;
+  overview: string;
+  evolution: ThreadSummaryItem[];
+  decisions: ThreadSummaryItem[];
+  disagreements: ThreadSummaryItem[];
+  blockers: ThreadSummaryItem[];
+  myActions: ThreadSummaryItem[];
+  messageCount: number;
+  cachedBodyCount: number;
+  truncatedCount: number;
+  filteredHrCount: number;
+  modelName?: string;
+  generatedAt?: number;
+  /** Stale 由纯本地缓存在读取时按当前指纹计算：为 true 时展示旧结果并提示用户点击更新。 */
+  stale?: boolean;
+}
+
+/** ThreadSummaryItem 是会话脉络中可溯源到具体邮件的单条结论。 */
+export interface ThreadSummaryItem {
+  /** TimeLabel 仅“背景演进”使用，如 12/20。 */
+  timeLabel?: string;
+  text: string;
+  /** MessageID 为当前会话内真实邮件 ID，无法确认归属时为空字符串。 */
+  messageId?: string;
+  /** DraftHint 仅“需要我做的事”使用，用于预填回复草稿意图（Draft-Only，绝不自动发送）。 */
+  draftHint?: string;
 }
 
 /** TodayBriefingData 汇总「今日聚焦」页面的三大模块（纯本地毫秒级组装，按需调用大模型）。 */
@@ -1115,6 +1153,8 @@ export const MailService = {
   getCacheStats: bind<[], CacheStats>("MailService.GetCacheStats", () => []),
   /** GetCachedMailTranslation 返回本次运行里已经得到的译文。没有记录时返回空结果，绝不调用模型。 */
   getCachedMailTranslation: bind<[string], MailTranslation>("MailService.GetCachedMailTranslation", (messageID: string) => [messageID]),
+  /** GetCachedThreadSummary 纯本地 0ms 读取整条会话脉络缓存，并按当前邮件指纹标记 stale（绝不自动调用模型）。 */
+  getCachedThreadSummary: bind<[string, string], ThreadAISummary | null>("MailService.GetCachedThreadSummary", (accountID: string, conversationID: string) => [accountID, conversationID]),
   /** GetMCPConfig 返回当前 Local MCP Server 配置与派生运行态（严禁包含明文 Token）。 */
   getMCPConfig: bind<[], MCPConfig>("MailService.GetMCPConfig", () => []),
   /** GetMenuBarSettings 返回 macOS 顶部菜单栏与后台常驻偏好。 */
@@ -1254,6 +1294,11 @@ export const MailService = {
   suggestContacts: bind<[string, string], ContactSuggestion[]>("MailService.SuggestContacts", (accountID: string, query: string) => [accountID, query]),
   /** SummarizeMessageWithAI 调用 System 2 (DeepSeek) 对单封邮件（及同主题脉络）生成一句话诉求、3条要点与快捷意图回复草稿，并持久化缓存。 */
   summarizeMessageWithAI: bind<[string, boolean], MessageAIMeta>("MailService.SummarizeMessageWithAI", (messageID: string, force: boolean) => [messageID, force]),
+  /**
+   * SummarizeThreadWithAI 显式调用 System 2 梳理整条会话，按指纹缓存并保留可追溯的真实邮件 ID。
+   * 仅读取本地缓存正文/单封摘要/预览；绝不自动外发邮件，也不向远端邮箱拉取正文。
+   */
+  summarizeThreadWithAI: bind<[SummarizeThreadInput], ThreadAISummary>("MailService.SummarizeThreadWithAI", (input: SummarizeThreadInput) => [input]),
   /** SyncAccount 执行单账号 L0 文件夹与 L1 收件箱滑动窗口只读同步（不下载正文与附件）。 */
   syncAccount: bind<[string], SyncResult>("MailService.SyncAccount", (accountID: string) => [accountID]),
   /** SyncDraftToServer 先保存草稿到本地 SQLite，再同步至 Exchange/Outlook 服务器「草稿」文件夹（绝不外发）。 */
