@@ -78,7 +78,16 @@ type MailService struct {
 	outboxNowFn             func() time.Time               // 可选时间源（默认 time.Now），便于单测确定性验证退避
 	snoozeNowFn             func() time.Time               // 可选时间源（默认 time.Now），便于单测确定性验证稍后到期巡检
 	snoozeNotifyFn          func(mygo.NotificationOptions) // 可选通知出口，便于单测验证通知参数
-	dockBadgeFn             func(string)                   // 可选 Dock 角标出口，便于单测避免依赖桌面主循环
+	sendQueueMu             sync.Mutex
+	sendQueue               map[string]*PendingSendItem
+	sendQueueTimers         map[string]func()
+	sendQueueRecentKeys     map[string]int64 // idempotencyKey -> 首次入队/派发时刻（Unix 毫秒），TTL 10 分钟惰性清理
+	sendQueueReservedKeys   map[string]int64 // 入队落库前的幂等键占位，避免并发同键重复写草稿
+	sendQueueNowFn          func() time.Time // 可选时间源，便于单测确定性验证队列倒计时与幂等键 TTL
+	sendQueueTimerFn        func(time.Duration, func()) func()
+	sendQueueDispatchFn     func(context.Context, PendingSendItem) error
+	sendQueueUpdatedHook    func(SendQueueUpdatedPayload) // 可选事件出口，便于单测捕获队列状态推送
+	dockBadgeFn             func(string)                  // 可选 Dock 角标出口，便于单测避免依赖桌面主循环
 	pushMu                  sync.RWMutex
 	pushWorkers             map[string]*pushWorkerHandle
 	bgStopCh                chan struct{}
@@ -353,6 +362,8 @@ func (s *MailService) ensureStore() (*MailStore, error) {
 
 func (s *MailService) Close() error {
 	s.stopMCPServer()
+	// 退出兜底：停止全部延迟发送定时器并取消未到期任务，绝不静默偷发；草稿已在入队时保存。
+	s.stopSendQueueOnClose()
 	s.mu.Lock()
 	var pollCancel context.CancelFunc
 	if s.bgStopCh != nil {
