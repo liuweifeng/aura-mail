@@ -10,6 +10,10 @@ import {
   AINoiseGroup,
   AITestResult,
   AIUnavailableState,
+  AskMailboxFallbackMatch,
+  AskMailboxCitation,
+  AskMailboxInput,
+  AskMailboxResult,
   AttachmentMeta,
   BatchDeleteInput,
   BatchReadInput,
@@ -92,6 +96,10 @@ export type {
   AINoiseGroup,
   AITestResult,
   AIUnavailableState,
+  AskMailboxFallbackMatch,
+  AskMailboxCitation,
+  AskMailboxInput,
+  AskMailboxResult,
   AttachmentMeta,
   BatchDeleteInput,
   BatchReadInput,
@@ -539,6 +547,31 @@ export const mailClient = {
   async reapplyClassificationRules(accountId = 'all'): Promise<number> {
     if (!isMyGo()) return 0;
     return MailService.reapplyClassificationRules(accountId);
+  },
+
+  /**
+   * 跨邮件本地 RAG 问答：仅在用户显式触发时调用，由后端完成本地召回、脱敏、边界包裹与白名单引用校验。
+   * 浏览器预览态（非桌面）不发起任何请求，返回中性空态提示。
+   */
+  async askLocalMailbox(input: AskMailboxInput): Promise<AskMailboxResult> {
+    if (!isMyGo()) {
+      return {
+        query: input.query,
+        mode: 'degraded',
+        answer: 'AI 问邮箱仅在 Aura Mail 桌面客户端中可用，当前不会发起任何 AI 请求。',
+        citations: [],
+        fallbackMatches: [],
+        filteredSensitiveCount: 0,
+        degradedReason: 'AI 问邮箱仅在 Aura Mail 桌面客户端中可用。',
+      };
+    }
+    return MailService.askLocalMailbox(input);
+  },
+
+  /** 按 RequestID 取消进行中的本地 RAG 问答（仅中止本次模型调用，不修改本地邮件或缓存）。 */
+  async cancelAskMailbox(requestId: string): Promise<boolean> {
+    if (!isMyGo() || !requestId.trim()) return false;
+    return MailService.cancelAskMailbox(requestId);
   },
 
   async summarizeMessageWithAI(messageId: string, force = false): Promise<MessageAIMeta> {
