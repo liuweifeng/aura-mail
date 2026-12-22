@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  BellOff,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -8,22 +9,37 @@ import {
   Cpu,
   HelpCircle,
   Loader2,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
+  Tag,
+  Trash2,
 } from 'lucide-react';
 import {
+  Account,
   AIConfig,
   AIDecisionPreset,
   AITestResult,
   AIUnavailableState,
+  ClassificationRule,
   DEFAULT_DECISION_PRESETS,
   mailClient,
 } from '../services/mailClient';
+import {
+  ClassificationRuleKind,
+  RULE_KIND_LABELS,
+  ruleKind,
+  ruleMatchLabel,
+  ruleScopeLabel,
+} from '../services/classificationRules';
 import { AIUnavailableHint } from './AIUnavailableHint';
 
 interface AISettingsPanelProps {
   onToast: (msg: string) => void;
+  accounts?: Account[];
+  onClassificationRulesChanged?: () => void;
 }
 
 interface LLMPreset {
@@ -117,7 +133,11 @@ function isLikelyLocalOrPrivateEndpoint(raw: string): boolean {
   }
 }
 
-export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => {
+export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({
+  onToast,
+  accounts = [],
+  onClassificationRulesChanged,
+}) => {
   const [cfg, setCfg] = useState<AIConfig | null>(null);
   const [decisionApiKey, setDecisionApiKey] = useState('');
   const [llmApiKey, setLlmApiKey] = useState('');
@@ -133,6 +153,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
   // AI 服务熔断状态：设置页给出中性提示 + 手动重试，而不是把连接失败渲染成配置错误
   const [unavailable, setUnavailable] = useState<AIUnavailableState | null>(null);
   const [retryingAI, setRetryingAI] = useState(false);
+  const [rules, setRules] = useState<ClassificationRule[]>([]);
+  const [rulesLoading, setRulesLoading] = useState(true);
+  const [rulesExpanded, setRulesExpanded] = useState(true);
+  const [ruleFilter, setRuleFilter] = useState<'all' | ClassificationRuleKind>('all');
+  const [ruleBusyId, setRuleBusyId] = useState<string | null>(null);
+  const [reapplyBusy, setReapplyBusy] = useState(false);
 
   useEffect(() => {
     // 打开设置页时拉一次最新配置与熔断状态（每次打开都重新同步，避免使用过期状态）
@@ -154,6 +180,12 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
       .getAIUnavailableState()
       .then((st) => setUnavailable(st?.unavailable ? st : null))
       .catch(() => setUnavailable(null));
+    setRulesLoading(true);
+    void mailClient
+      .listClassificationRules('all')
+      .then((list) => setRules(list))
+      .catch(() => setRules([]))
+      .finally(() => setRulesLoading(false));
     const off = mailClient.onAIUnavailable((st) => setUnavailable(st ?? null));
     return () => off();
   }, []);
@@ -178,6 +210,87 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
       onToast(err instanceof Error ? err.message : '重试邮件智能分类服务失败');
     } finally {
       setRetryingAI(false);
+    }
+  };
+
+  const refreshRuleList = async () => {
+    try {
+      const list = await mailClient.listClassificationRules('all');
+      setRules(list);
+    } catch {
+      // 刷新失败保留旧列表，不打断设置页其他操作
+    }
+  };
+
+  const handleToggleRule = async (rule: ClassificationRule) => {
+    if (ruleBusyId) return;
+    setRuleBusyId(rule.id);
+    try {
+      await mailClient.toggleClassificationRule(rule.id, !rule.enabled);
+      await refreshRuleList();
+      onClassificationRulesChanged?.();
+      onToast(rule.enabled ? '已停用规则并清理对应判定' : '已启用规则并即时生效');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '切换规则状态失败');
+    } finally {
+      setRuleBusyId(null);
+    }
+  };
+
+  const handleDeleteRule = async (rule: ClassificationRule) => {
+    if (ruleBusyId) return;
+    setRuleBusyId(rule.id);
+    try {
+      await mailClient.deleteClassificationRule(rule.id);
+      await refreshRuleList();
+      onClassificationRulesChanged?.();
+      onToast('已删除规则并清除历史规则判定（单封摘要保留）');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '删除规则失败');
+    } finally {
+      setRuleBusyId(null);
+    }
+  };
+
+  const handleReapplyRules = async () => {
+    if (reapplyBusy) return;
+    setReapplyBusy(true);
+    try {
+      const count = await mailClient.reapplyClassificationRules('all');
+      await refreshRuleList();
+      onClassificationRulesChanged?.();
+      onToast(count > 0 ? `已按规则重整 ${count} 封邮件（0ms、零 Token）` : '当前没有命中规则的邮件');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '按规则重整失败');
+    } finally {
+      setReapplyBusy(false);
+    }
+  };
+
+  const handleChangeRuleAction = async (rule: ClassificationRule, nextAction: string) => {
+    if (ruleBusyId) return;
+    setRuleBusyId(rule.id);
+    try {
+      const isVip = nextAction === 'vip';
+      const actionCategory = isVip ? 'action' : nextAction;
+      const saved = await mailClient.saveClassificationRule({
+        id: rule.id,
+        accountId: rule.accountId,
+        matchType: rule.matchType,
+        matchValue: rule.matchValue,
+        actionCategory,
+        isVip,
+        priorityOverride: isVip ? 'high' : actionCategory === 'action' ? 'high' : 'low',
+        enabled: rule.enabled,
+        note: rule.note,
+      });
+      await refreshRuleList();
+      onClassificationRulesChanged?.();
+      onToast(`已更新为「${isVip ? 'VIP 必看' : actionCategory === 'action' ? '待你行动' : actionCategory === 'system' ? '系统通知' : '仅知悉'}」，即时生效 ${saved.affectedCount} 封`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '更新规则动作失败');
+    } finally {
+      setRuleBusyId(null);
     }
   };
 
@@ -319,6 +432,16 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
         <span className="leading-relaxed">{res.message}</span>
       </div>
     );
+  };
+
+  const filteredRules = rules.filter((rule) =>
+    ruleFilter === 'all' ? true : ruleKind(rule) === ruleFilter
+  );
+  const ruleCounts: Record<'all' | ClassificationRuleKind, number> = {
+    all: rules.length,
+    vip: rules.filter((r) => ruleKind(r) === 'vip').length,
+    fold: rules.filter((r) => ruleKind(r) === 'fold').length,
+    override: rules.filter((r) => ruleKind(r) === 'override').length,
   };
 
   return (
@@ -725,6 +848,180 @@ export const AISettingsPanel: React.FC<AISettingsPanelProps> = ({ onToast }) => 
         {unavailable?.unavailable && (unavailable.scope ?? 'decision') === 'decision' && (
           <div className="mt-3">
             <AIUnavailableHint state={unavailable} retrying={retryingAI} onRetry={() => void handleRetryAI()} />
+          </div>
+        )}
+      </div>
+
+      {/* 3.5 VIP 与分类规则（本机确定性优先规则层，不增加侧栏一级 Tab） */}
+      <div className="rounded-2xl border border-black/[0.06] bg-white p-4">
+        <div className="flex items-start justify-between gap-3">
+          <button
+            type="button"
+            aria-expanded={rulesExpanded}
+            onClick={() => setRulesExpanded((v) => !v)}
+            className="flex flex-1 items-start gap-2 text-left"
+          >
+            {rulesExpanded ? (
+              <ChevronDown className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
+            ) : (
+              <ChevronRight className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
+            )}
+            <div>
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-900">
+                <Star className="h-4 w-4 text-amber-500" />
+                <span>VIP 与分类规则</span>
+                <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] font-medium text-zinc-600 tabular-nums">
+                  {rules.length}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11.5px] text-zinc-500">
+                本机确定性优先：0ms、零 Token，AI 关闭或熔断时照常生效；命中 VIP 始终进入待你行动，命中折叠只降噪，绝不自动归档、标已读或删除。
+              </p>
+            </div>
+          </button>
+          {rulesExpanded && (
+            <button
+              type="button"
+              disabled={reapplyBusy}
+              onClick={() => void handleReapplyRules()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-black/[0.08] bg-zinc-50 px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-700 transition hover:bg-zinc-100 disabled:opacity-50"
+            >
+              {reapplyBusy ? (
+                <Loader2 className="h-3 w-3 animate-spin text-blue-600" />
+              ) : (
+                <RefreshCw className="h-3 w-3 text-blue-600" />
+              )}
+              <span>按规则重整收件箱（0ms）</span>
+            </button>
+          )}
+        </div>
+
+        {rulesExpanded && (
+          <div className="mt-3 space-y-2.5 border-t border-black/[0.05] pt-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  ['all', '全部'],
+                  ['vip', 'VIP'],
+                  ['fold', '折叠'],
+                  ['override', '纠偏'],
+                ] as ['all' | ClassificationRuleKind, string][]
+              ).map(([value, label]) => {
+                const active = ruleFilter === value;
+                return (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => setRuleFilter(value)}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? 'border-blue-500/40 bg-blue-50 text-blue-700'
+                        : 'border-black/[0.07] bg-zinc-50 text-zinc-600 hover:bg-white'
+                    }`}
+                  >
+                    {label}
+                    <span className="ml-1 tabular-nums text-zinc-400">{ruleCounts[value]}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {rulesLoading ? (
+              <div className="flex items-center justify-center gap-2 py-4 text-[12px] text-zinc-400">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>正在加载分类规则…</span>
+              </div>
+            ) : filteredRules.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-black/[0.08] bg-zinc-50/60 px-3 py-4 text-center text-[11.5px] text-zinc-400">
+                {rules.length === 0
+                  ? '尚未设置规则：可在邮件右键菜单、详情「⋯ 更多」或今日聚焦卡片中一键设为 VIP / 始终折叠 / 修正分类。'
+                  : '当前筛选条件下没有规则。'}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {filteredRules.map((rule) => {
+                  const kind = ruleKind(rule);
+                  const accountLabel = rule.accountId
+                    ? accounts.find((a) => a.id === rule.accountId)?.label || rule.accountId
+                    : '';
+                  const kindClass =
+                    kind === 'vip'
+                      ? 'bg-amber-500/12 text-amber-800'
+                      : kind === 'fold'
+                        ? 'bg-zinc-500/10 text-zinc-600'
+                        : 'bg-blue-500/10 text-blue-700';
+                  const ActionIcon = kind === 'vip' ? Star : kind === 'fold' ? BellOff : Tag;
+                  const actionValue = rule.isVip ? 'vip' : rule.actionCategory;
+                  return (
+                    <div
+                      key={rule.id}
+                      className={`flex flex-wrap items-center gap-2 rounded-xl border border-black/[0.06] bg-zinc-50/60 px-3 py-2 ${
+                        rule.enabled ? '' : 'opacity-60'
+                      }`}
+                    >
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium ${kindClass}`}
+                      >
+                        <ActionIcon className="h-2.5 w-2.5" />
+                        {RULE_KIND_LABELS[kind]}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[12px] font-medium text-zinc-800">
+                          {ruleMatchLabel(rule)}
+                        </div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10.5px] text-zinc-400">
+                          <span className="rounded bg-black/[0.05] px-1.5 py-0.5 text-zinc-600">
+                            {ruleScopeLabel(rule, accountLabel)}
+                          </span>
+                          {!rule.enabled && <span>已停用</span>}
+                          {rule.note && <span className="truncate">{rule.note}</span>}
+                        </div>
+                      </div>
+                      <select
+                        value={actionValue}
+                        disabled={ruleBusyId !== null}
+                        onChange={(e) => void handleChangeRuleAction(rule, e.target.value)}
+                        title="编辑规则动作"
+                        aria-label="编辑规则动作"
+                        className="h-7 shrink-0 rounded-lg border border-black/[0.08] bg-white px-1.5 text-[11px] text-zinc-700 outline-none focus:border-blue-400 disabled:opacity-50"
+                      >
+                        <option value="vip">VIP 必看</option>
+                        <option value="action">待你行动</option>
+                        <option value="cc">仅知悉</option>
+                        <option value="system">系统通知</option>
+                      </select>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={rule.enabled}
+                        aria-label={rule.enabled ? '停用规则' : '启用规则'}
+                        disabled={ruleBusyId !== null}
+                        onClick={() => void handleToggleRule(rule)}
+                        className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-50 ${
+                          rule.enabled ? 'bg-blue-600' : 'bg-zinc-300'
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${
+                            rule.enabled ? 'translate-x-4' : 'translate-x-0.5'
+                          }`}
+                        />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={ruleBusyId !== null}
+                        onClick={() => void handleDeleteRule(rule)}
+                        title="删除规则"
+                        aria-label="删除规则"
+                        className="shrink-0 rounded-lg p-1.5 text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </div>

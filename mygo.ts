@@ -196,6 +196,24 @@ export interface CategoryPreset {
   color: string;
 }
 
+/** ClassificationRule 表示一条本地确定性分类规则（VIP / 始终折叠 / 单封纠正）。 */
+export interface ClassificationRule {
+  id: string;
+  accountId: string;
+  /** message_override | sender_email | sender_domain */
+  matchType: string;
+  matchValue: string;
+  /** action | cc | system */
+  actionCategory: string;
+  isVip: boolean;
+  /** high | medium | low | "" */
+  priorityOverride: string;
+  enabled: boolean;
+  note: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /** ConfigureEASFallbackInput 用于为已有自建 Exchange EWS 账号绑定外网免 VPN ActiveSync 备用通道。 */
 export interface ConfigureEASFallbackInput {
   accountId: string;
@@ -589,6 +607,10 @@ export interface MessageAIMeta {
   summaryModel?: string;
   decidedAt?: number;
   summarizedAt?: number;
+  /** DecisionSource 标记分类判定来源：rule_override | rule_vip | rule_sender | rule_domain | builtin_rule | ai | ''。 */
+  decisionSource?: string;
+  /** MatchedRuleID 记录命中的本地确定性规则 ID（仅 rule_* 来源时非空）。 */
+  matchedRuleId?: string;
 }
 
 /** MessageDetail 是 L2 按需拉取后的完整邮件视图。 */
@@ -797,6 +819,27 @@ export interface SaveAIConfigInput {
   replyTone: string;
   followUpHours: number;
   autoAnalyzeOnSync: boolean;
+}
+
+/** SaveClassificationRuleInput 用于新增或覆盖同键规则（同发件人/域名只保留一条有效规则）。 */
+export interface SaveClassificationRuleInput {
+  id?: string;
+  accountId: string;
+  matchType: string;
+  matchValue: string;
+  actionCategory: string;
+  isVip: boolean;
+  priorityOverride: string;
+  enabled?: boolean;
+  note: string;
+}
+
+/** SaveRuleResult 返回规则与即时套用结果，供前端 Toast 展示受影响数量与撤销快照。 */
+export interface SaveRuleResult {
+  rule: ClassificationRule;
+  previousRule?: ClassificationRule;
+  affectedCount: number;
+  previousMetas?: MessageAIMeta[];
 }
 
 /** SearchRequest 控制双轨搜索（本地 FTS5 + 服务端历史全量检索）。 */
@@ -1022,6 +1065,8 @@ export const MailService = {
   connectIMAP: bind<[IMAPConnectInput], Account>("MailService.ConnectIMAP", (input: IMAPConnectInput) => [input]),
   /** CreateFolder 在账号根目录或指定父文件夹下创建新目录并同步到服务器。 */
   createFolder: bind<[CreateFolderInput], Folder>("MailService.CreateFolder", (input: CreateFolderInput) => [input]),
+  /** DeleteClassificationRule 删除规则并清除其分类判定（保留单封摘要）；撤销时按 restoreMetas 还原快照。 */
+  deleteClassificationRule: bind<[string, MessageAIMeta[]], void>("MailService.DeleteClassificationRule", (ruleID: string, restoreMetas: MessageAIMeta[]) => [ruleID, restoreMetas]),
   /** DeleteFolder 安全删除自定义文件夹（严禁删除收件箱/已发送/草稿/垃圾邮件/已删除邮件等系统目录）。 */
   deleteFolder: bind<[DeleteFolderInput], void>("MailService.DeleteFolder", (input: DeleteFolderInput) => [input]),
   deleteLocalDraft: bind<[string], void>("MailService.DeleteLocalDraft", (draftID: string) => [draftID]),
@@ -1076,6 +1121,8 @@ export const MailService = {
   listAccounts: bind<[], Account[]>("MailService.ListAccounts", () => []),
   /** ListCategoryPresets 返回从服务器 CategoryList 同步及本地已使用的分类颜色列表。 */
   listCategoryPresets: bind<[string], CategoryPreset[]>("MailService.ListCategoryPresets", (accountID: string) => [accountID]),
+  /** ListClassificationRules 返回本地确定性分类规则（accountID 为空或 all 时返回全部；否则含全局规则）。 */
+  listClassificationRules: bind<[string], ClassificationRule[]>("MailService.ListClassificationRules", (accountID: string) => [accountID]),
   listDrafts: bind<[], LocalDraft[]>("MailService.ListDrafts", () => []),
   /** ListFolders 返回指定账号（或全部账号）的文件夹列表。 */
   listFolders: bind<[string], Folder[]>("MailService.ListFolders", (accountID: string) => [accountID]),
@@ -1118,6 +1165,8 @@ export const MailService = {
   pickAttachments: bind<[], OutgoingAttachment[]>("MailService.PickAttachments", () => []),
   /** PrintMailHTML 打开独立邮件打印预览窗并调用 macOS 原生打印面板（WKWebView 不响应前端 window.print()）。 */
   printMailHTML: bind<[string, string], void>("MailService.PrintMailHTML", (title: string, htmlContent: string) => [title, htmlContent]),
+  /** ReapplyClassificationRules 纯本地 0ms 重套全部启用规则，返回命中邮件数量。 */
+  reapplyClassificationRules: bind<[string], number>("MailService.ReapplyClassificationRules", (accountID: string) => [accountID]),
   /** RefreshDockBadge 按所有活跃账号收件箱未读数实时刷新 macOS Dock 图标红点，并联动更新顶部菜单栏徽标。 */
   refreshDockBadge: bind<[], void>("MailService.RefreshDockBadge", () => []),
   /**
@@ -1150,6 +1199,8 @@ export const MailService = {
   saveAIConfig: bind<[SaveAIConfigInput], AIConfig>("MailService.SaveAIConfig", (input: SaveAIConfigInput) => [input]),
   /** SaveAttachmentAs 按需下载附件后通过系统原生保存对话框另存到用户选定位置；返回保存路径，用户取消时返回空字符串。 */
   saveAttachmentAs: bind<[string], string>("MailService.SaveAttachmentAs", (attachmentID: string) => [attachmentID]),
+  /** SaveClassificationRule 新增/覆盖规则并在同一事务内即时套用到本地匹配邮件（0ms、零 Token）。 */
+  saveClassificationRule: bind<[SaveClassificationRuleInput], SaveRuleResult>("MailService.SaveClassificationRule", (input: SaveClassificationRuleInput) => [input]),
   saveDraft: bind<[LocalDraft], LocalDraft>("MailService.SaveDraft", (draft: LocalDraft) => [draft]),
   /**
    * SaveMCPConfig 原子校验、切换本机 127.0.0.1 监听器并持久化配置。
@@ -1188,6 +1239,8 @@ export const MailService = {
   syncFolder: bind<[string, string], SyncResult>("MailService.SyncFolder", (accountID: string, folderID: string) => [accountID, folderID]),
   /** TestAIConnection 分别测试 System 1 决策模型或 System 2 大模型的实时连通性与延迟。 */
   testAIConnection: bind<[string], AITestResult>("MailService.TestAIConnection", (target: string) => [target]),
+  /** ToggleClassificationRule 启用/停用规则，并即时清理或重新套用匹配邮件的分类判定。 */
+  toggleClassificationRule: bind<[string, boolean], void>("MailService.ToggleClassificationRule", (ruleID: string, enabled: boolean) => [ruleID, enabled]),
   /**
    * ToggleLocalStar 切换星标状态；当账号未开启只读保护锁时同步回写至 Exchange 服务器 Flag。
    * 本地星标始终以用户本次操作为准；服务器同步失败时返回错误并提示「本地已更新，暂未同步到服务器」，绝不静默成功。

@@ -26,6 +26,7 @@ import {
   AttachmentMeta,
   CacheStats,
   CategoryPreset,
+  ClassificationRule,
   Folder,
   formatRecipientEntry,
   ForwardMailInput,
@@ -39,6 +40,8 @@ import {
   MessageDetail,
   MessageSummary,
   ReplyMailInput,
+  SaveClassificationRuleInput,
+  SaveRuleResult,
   SearchResult,
   SendMailInput,
   TodayBriefingData,
@@ -78,6 +81,15 @@ import {
   createReadCommitTracker,
   shouldMarkReadOnOpen,
 } from './services/progressiveDisclosure';
+import {
+  buildClassificationRuleInput,
+  matchRuleForMessage,
+  ruleToSaveInput,
+} from './services/classificationRules';
+import {
+  ClassificationCorrectionDialog,
+  ClassificationCorrectionSubmit,
+} from './components/ClassificationCorrectionDialog';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
 function orderedRowIds(input: {
@@ -156,6 +168,7 @@ export function App() {
   const [drafts, setDrafts] = useState<LocalDraft[]>([]);
   const [serverDrafts, setServerDrafts] = useState<MessageSummary[]>([]);
   const [categoryPresets, setCategoryPresets] = useState<CategoryPreset[]>([]);
+  const [classificationRules, setClassificationRules] = useState<ClassificationRule[]>([]);
   const [cacheStats, setCacheStats] = useState<CacheStats>(INITIAL_STATS);
 
   const [activeView, setActiveView] = useState<SidebarView>('inbox');
@@ -407,15 +420,26 @@ export function App() {
   const [moveFilter, setMoveFilter] = useState('');
   const [movingBusy, setMovingBusy] = useState(false);
 
-  // Toast 轻提示
-  const [toast, setToast] = useState<string | null>(null);
+  // 分类纠偏对话框
+  const [correctionTarget, setCorrectionTarget] = useState<MessageSummary | null>(null);
+  const [ruleSaving, setRuleSaving] = useState(false);
+
+  // Toast 轻提示（可附「撤销」动作）
+  const [toast, setToast] = useState<{
+    text: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null>(null);
   const showToast = useCallback((text: string) => {
-    setToast(text);
+    setToast({ text });
+  }, []);
+  const showActionToast = useCallback((text: string, actionLabel: string, onAction: () => void) => {
+    setToast({ text, actionLabel, onAction });
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 3600);
+    const timer = window.setTimeout(() => setToast(null), toast.actionLabel ? 7000 : 3600);
     return () => window.clearTimeout(timer);
   }, [toast]);
 
@@ -453,8 +477,9 @@ export function App() {
       mailClient.listServerDrafts('all'),
       mailClient.getCacheStats(),
       mailClient.listCategoryPresets('all'),
+      mailClient.listClassificationRules('all'),
     ]);
-    const [accsRes, foldersRes, draftsRes, srvDraftsRes, statsRes, presetsRes] = results;
+    const [accsRes, foldersRes, draftsRes, srvDraftsRes, statsRes, presetsRes, rulesRes] = results;
     // 文件夹快照使用独立序号守卫，避免局部 refreshFoldersOnly 吞掉全量账号/草稿更新
     if (foldersReqId === foldersReqIdRef.current && foldersRes.status === 'fulfilled') {
       setFolders(foldersRes.value);
@@ -465,6 +490,7 @@ export function App() {
     if (srvDraftsRes.status === 'fulfilled') setServerDrafts(srvDraftsRes.value);
     if (statsRes.status === 'fulfilled') setCacheStats(statsRes.value);
     if (presetsRes.status === 'fulfilled') setCategoryPresets(presetsRes.value);
+    if (rulesRes.status === 'fulfilled') setClassificationRules(rulesRes.value);
     if (
       accsRes.status === 'fulfilled' &&
       draftsRes.status === 'fulfilled' &&
@@ -1707,6 +1733,205 @@ export function App() {
     }
   }, [activeAccountId, activeView, aiRetrying, refreshMessages, refreshTodayBriefing, showToast]);
 
+  const refreshAfterClassificationChange = useCallback(async () => {
+    await Promise.allSettled([
+      refreshMessages(),
+      refreshMetadata(),
+      refreshTodayBriefing(activeQueryRef.current.accountId),
+      mailClient.refreshMenuBarOverview(false),
+    ]);
+    const current = selectedSummaryRef.current;
+    if (current) {
+      void loadMessageDetail(current, { markRead: false, remember: false });
+    }
+  }, [loadMessageDetail, refreshMessages, refreshMetadata, refreshTodayBriefing]);
+
+  const handleUndoClassificationChange = useCallback(
+    async (result: SaveRuleResult) => {
+      try {
+        await mailClient.deleteClassificationRule(result.rule.id, result.previousMetas || []);
+        if (result.previousRule) {
+          await mailClient.saveClassificationRule(ruleToSaveInput(result.previousRule));
+        }
+        await refreshAfterClassificationChange();
+        showToast('已撤销分类规则更改');
+      } catch (err) {
+        showToast(err instanceof Error ? `撤销失败：${err.message}` : '撤销分类规则失败');
+      }
+    },
+    [refreshAfterClassificationChange, showToast]
+  );
+
+  const saveClassificationRuleWithFeedback = useCallback(
+    async (input: SaveClassificationRuleInput, successLabel: string) => {
+      const result = await mailClient.saveClassificationRule(input);
+      await refreshAfterClassificationChange();
+      const affected = result.affectedCount > 0 ? `，已即时生效 ${result.affectedCount} 封` : '';
+      const overwritten = result.previousRule
+        ? `（已覆盖原有${result.previousRule.isVip ? ' VIP ' : ''}规则）`
+        : '';
+      showActionToast(`${successLabel}${affected}${overwritten}`, '撤销', () => {
+        void handleUndoClassificationChange(result);
+      });
+      return result;
+    },
+    [handleUndoClassificationChange, refreshAfterClassificationChange, showActionToast]
+  );
+
+  const restoreDeletedRuleWithFeedback = useCallback(
+    (rule: ClassificationRule, successLabel: string) => {
+      showActionToast(successLabel, '撤销', () => {
+        void (async () => {
+          try {
+            await mailClient.saveClassificationRule(ruleToSaveInput(rule));
+            await refreshAfterClassificationChange();
+            showToast('已恢复分类规则');
+          } catch (err) {
+            showToast(err instanceof Error ? `恢复规则失败：${err.message}` : '恢复分类规则失败');
+          }
+        })();
+      });
+    },
+    [refreshAfterClassificationChange, showActionToast, showToast]
+  );
+
+  const handleQuickVip = useCallback(
+    async (msg: MessageSummary) => {
+      try {
+        const active = matchRuleForMessage(classificationRules, msg);
+        if (active && active.isVip) {
+          await mailClient.deleteClassificationRule(active.id, []);
+          await refreshAfterClassificationChange();
+          restoreDeletedRuleWithFeedback(active, '已取消 VIP');
+          return;
+        }
+        let input = buildClassificationRuleInput({
+          message: msg,
+          scope: 'sender',
+          actionCategory: 'action',
+          accountScope: 'account',
+          isVip: true,
+        });
+        if (!input) {
+          input = buildClassificationRuleInput({
+            message: msg,
+            scope: 'message',
+            actionCategory: 'action',
+            accountScope: 'account',
+            isVip: true,
+          });
+        }
+        if (!input) {
+          showToast('该邮件无法设为 VIP');
+          return;
+        }
+        await saveClassificationRuleWithFeedback(input, '已设为 VIP（始终待你行动）');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '设置 VIP 失败');
+      }
+    },
+    [
+      classificationRules,
+      refreshAfterClassificationChange,
+      restoreDeletedRuleWithFeedback,
+      saveClassificationRuleWithFeedback,
+      showToast,
+    ]
+  );
+
+  const handleQuickFold = useCallback(
+    async (msg: MessageSummary, matchType: 'sender_email' | 'sender_domain') => {
+      try {
+        const active = matchRuleForMessage(classificationRules, msg);
+        if (
+          active &&
+          !active.isVip &&
+          active.actionCategory === 'system' &&
+          active.matchType === matchType
+        ) {
+          await mailClient.deleteClassificationRule(active.id, []);
+          await refreshAfterClassificationChange();
+          restoreDeletedRuleWithFeedback(
+            active,
+            matchType === 'sender_email' ? '已取消折叠此发件人通知' : '已取消折叠此域名通知'
+          );
+          return;
+        }
+        const input = buildClassificationRuleInput({
+          message: msg,
+          scope: matchType === 'sender_email' ? 'sender' : 'domain',
+          actionCategory: 'system',
+          accountScope: 'account',
+        });
+        if (!input) {
+          showToast(
+            matchType === 'sender_email'
+              ? '发件人邮箱无效，无法按发件人设置规则'
+              : '发件人域名无效，无法按域名设置规则'
+          );
+          return;
+        }
+        await saveClassificationRuleWithFeedback(
+          input,
+          matchType === 'sender_email'
+            ? '已始终折叠此发件人通知'
+            : '已始终折叠此域名通知'
+        );
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '设置折叠规则失败');
+      }
+    },
+    [
+      classificationRules,
+      refreshAfterClassificationChange,
+      restoreDeletedRuleWithFeedback,
+      saveClassificationRuleWithFeedback,
+      showToast,
+    ]
+  );
+
+  const handleOpenClassificationCorrection = useCallback((msg: MessageSummary) => {
+    setCorrectionTarget(msg);
+  }, []);
+
+  const handleSubmitClassificationCorrection = useCallback(
+    async (payload: ClassificationCorrectionSubmit) => {
+      if (ruleSaving) return;
+      const input = buildClassificationRuleInput({
+        message: payload.message,
+        scope: payload.scope,
+        actionCategory: payload.actionCategory,
+        accountScope: payload.accountScope,
+      });
+      if (!input) {
+        showToast('发件人邮箱或域名无效，仅支持「仅此封」');
+        return;
+      }
+      setRuleSaving(true);
+      try {
+        const targetLabel =
+          payload.actionCategory === 'action'
+            ? '已修正为待你行动'
+            : payload.actionCategory === 'system'
+              ? '已修正为系统通知'
+              : '已修正为仅知悉';
+        const scopeLabel =
+          payload.scope === 'message'
+            ? '仅此封'
+            : payload.scope === 'sender'
+              ? `今后来自 ${input.matchValue}`
+              : `今后来自域名 ${input.matchValue}`;
+        await saveClassificationRuleWithFeedback(input, `${targetLabel}（${scopeLabel}）`);
+        setCorrectionTarget(null);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '修正分类失败');
+      } finally {
+        setRuleSaving(false);
+      }
+    },
+    [ruleSaving, saveClassificationRuleWithFeedback, showToast]
+  );
+
   const handleComposeFollowUp = useCallback(
     (item: WaitingFollowUpItem) => {
       const toStr = (item.message.to || [])
@@ -2888,6 +3113,10 @@ export function App() {
               onSnoozeLocal={(id) => void handleSnoozeLocal(id)}
               onArchiveGroup={(ids) => void handleArchiveGroup(ids)}
               onComposeFollowUp={handleComposeFollowUp}
+              classificationRules={classificationRules}
+              onToggleVip={(msg) => void handleQuickVip(msg)}
+              onToggleFold={(msg, matchType) => void handleQuickFold(msg, matchType)}
+              onCorrectClassification={handleOpenClassificationCorrection}
               onNotify={showToast}
             />
           ) : (
@@ -2953,6 +3182,10 @@ export function App() {
             onBatchStar={(msgs, starred) => void handleBatchStar(msgs, starred)}
             onBatchArchiveLocal={(ids, archived) => void handleBatchArchiveLocal(ids, archived)}
             onPrintMessage={(msg) => void handlePrintMessage(msg)}
+            classificationRules={classificationRules}
+            onToggleVip={(msg) => void handleQuickVip(msg)}
+            onToggleFold={(msg, matchType) => void handleQuickFold(msg, matchType)}
+            onCorrectClassification={handleOpenClassificationCorrection}
             onToast={showToast}
           />
           )}
@@ -3058,12 +3291,25 @@ export function App() {
             onRevealAttachment={(att) => void handleRevealAttachment(att)}
             onSaveAttachmentAs={(att) => void handleSaveAttachmentAs(att)}
             onSearchSender={handleSearchSender}
+            classificationRules={classificationRules}
+            onToggleVip={(msg) => void handleQuickVip(msg)}
+            onToggleFold={(msg, matchType) => void handleQuickFold(msg, matchType)}
+            onCorrectClassification={handleOpenClassificationCorrection}
             onNotify={showToast}
           />
         </div>
         </>
         )}
       </main>
+
+      <ClassificationCorrectionDialog
+        target={correctionTarget}
+        saving={ruleSaving}
+        onClose={() => {
+          if (!ruleSaving) setCorrectionTarget(null);
+        }}
+        onSubmit={handleSubmitClassificationCorrection}
+      />
 
       {/* 账号、按需缓存与安全设置弹窗 */}
       <SettingsModal
@@ -3092,6 +3338,7 @@ export function App() {
           void refreshMessages();
         }}
         onSyncAccount={(accId) => void handleSyncSingleAccount(accId)}
+        onClassificationRulesChanged={() => void refreshAfterClassificationChange()}
         onAccountUpdated={(updated) => {
           setAccounts((prev) => prev.map((a) => (a.id === updated.id ? updated : a)));
           if (updated.paused && activeAccountId === updated.id) {
@@ -3434,8 +3681,21 @@ export function App() {
             style={{ zIndex: Z_LAYER.toast }}
             className="pointer-events-none fixed bottom-5 left-1/2 -translate-x-1/2"
           >
-            <div className="glass-capsule pointer-events-auto rounded-full border border-black/[0.08] px-4 py-2 text-[12.5px] font-medium text-zinc-800">
-              {toast}
+            <div className="glass-capsule pointer-events-auto flex items-center gap-3 rounded-full border border-black/[0.08] px-4 py-2 text-[12.5px] font-medium text-zinc-800">
+              <span>{toast.text}</span>
+              {toast.actionLabel && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = toast.onAction;
+                    setToast(null);
+                    action?.();
+                  }}
+                  className="shrink-0 rounded-full bg-zinc-900 px-2.5 py-0.5 text-[11.5px] font-medium text-white transition hover:bg-zinc-700"
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
             </div>
           </div>
         </Portal>

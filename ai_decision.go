@@ -288,10 +288,11 @@ func evaluateDecisionTruthTable(msg MessageSummary, role string, ans map[string]
 	}
 
 	meta := MessageAIMeta{
-		MessageID:     msg.ID,
-		SensitiveHR:   pHR >= 0.75,
-		DecisionModel: modelName,
-		DecidedAt:     time.Now().UnixMilli(),
+		MessageID:      msg.ID,
+		SensitiveHR:    pHR >= 0.75,
+		DecisionModel:  modelName,
+		DecidedAt:      time.Now().UnixMilli(),
+		DecisionSource: DecisionSourceAI,
 	}
 
 	// 1. 自己发出的邮件
@@ -430,14 +431,15 @@ func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailS
 	// 快速本地兜底：常见周报/日报/月报/纪要标题直接排除（即使 AI 关闭或超时也能防误报）
 	if isPeriodicReportSubject(msg.Subject) {
 		_ = store.UpsertMessageAIMeta(MessageAIMeta{
-			MessageID:     msg.ID,
-			Category:      "fyi_sent",
-			IntentLabel:   "周期汇报",
-			Priority:      "low",
-			Confidence:    95,
-			Reason:        "汇报/纪要类邮件，通常无需对方回复",
-			DecisionModel: "rule",
-			DecidedAt:     time.Now().UnixMilli(),
+			MessageID:      msg.ID,
+			Category:       "fyi_sent",
+			IntentLabel:    "周期汇报",
+			Priority:       "low",
+			Confidence:     95,
+			Reason:         "汇报/纪要类邮件，通常无需对方回复",
+			DecisionModel:  "rule",
+			DecidedAt:      time.Now().UnixMilli(),
+			DecisionSource: DecisionSourceBuiltinRule,
 		})
 		return false
 	}
@@ -489,14 +491,15 @@ func (s *MailService) evaluateSentExpectsReply(ctx context.Context, store *MailS
 		reason = fmt.Sprintf("明确期待对方回复（概率 %.0f%%）", prob*100)
 	}
 	_ = store.UpsertMessageAIMeta(MessageAIMeta{
-		MessageID:     msg.ID,
-		Category:      cat,
-		IntentLabel:   label,
-		Priority:      "medium",
-		Confidence:    int(math.Round(math.Max(prob, 1-prob) * 100)),
-		Reason:        reason,
-		DecisionModel: modelUsed,
-		DecidedAt:     time.Now().UnixMilli(),
+		MessageID:      msg.ID,
+		Category:       cat,
+		IntentLabel:    label,
+		Priority:       "medium",
+		Confidence:     int(math.Round(math.Max(prob, 1-prob) * 100)),
+		Reason:         reason,
+		DecisionModel:  modelUsed,
+		DecidedAt:      time.Now().UnixMilli(),
+		DecisionSource: DecisionSourceAI,
 	})
 	return expects
 }
@@ -544,13 +547,6 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 	if err != nil {
 		return nil, err
 	}
-	cfg, decisionKey, err := s.resolveDecisionAIConfig(true)
-	if err != nil {
-		return nil, err
-	}
-	if !cfg.Enabled {
-		return map[string]MessageAIMeta{}, nil
-	}
 
 	// 未显式指定 messageIDs 时，与今日聚焦保持一致拉取最近 80 封收件箱邮件，避免只跑前 25 封导致剩余未分流数永远卡住
 	var targets []MessageSummary
@@ -584,9 +580,56 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 	}
 	existingMap, _ := store.GetMessageAIMetaMap(ids)
 
+	accountMap := make(map[string]Account)
+	if accs, aErr := store.ListAccounts(); aErr == nil {
+		for _, a := range accs {
+			accountMap[a.ID] = a
+		}
+	}
+
+	// [1][2] System 1 之前先走本地确定性规则层与内置兜底规则（0ms、零 Token，熔断期/关闭 AI 照常生效）。
+	results := make(map[string]MessageAIMeta)
+	pending := make([]MessageSummary, 0, len(targets))
+	rules, _ := store.ListClassificationRules("")
+	now := time.Now().UnixMilli()
+	for _, m := range targets {
+		if ex, ok := existingMap[m.ID]; ok && ex.DecidedAt > 0 {
+			// 规则判定为最高优先级：即使 force=true 也不再用 AI 覆盖，等待规则变更时显式更新。
+			if !force || strings.HasPrefix(ex.DecisionSource, "rule_") {
+				results[m.ID] = ex
+				continue
+			}
+		}
+		if rule, ok := matchClassificationRule(rules, m); ok {
+			meta := buildRuleAIMeta(m, rule, now)
+			_ = store.UpsertMessageAIMeta(meta)
+			results[m.ID] = meta
+			continue
+		}
+		existingMeta := existingMap[m.ID]
+		if builtinMeta, ok := evaluateBuiltinDeterministicRule(m, accountMap[m.AccountID], existingMeta, now); ok {
+			_ = store.UpsertMessageAIMeta(builtinMeta)
+			results[m.ID] = builtinMeta
+			continue
+		}
+		pending = append(pending, m)
+	}
+	if len(pending) == 0 {
+		return results, nil
+	}
+
+	cfg, decisionKey, err := s.resolveDecisionAIConfig(true)
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.Enabled {
+		// AI 关闭时本地确定性规则已经完成即时分流，不发起任何模型请求。
+		return results, nil
+	}
+
 	// 只对确实需要请求模型的邮件判断熔断：没有待分类邮件时即使熔断中也应正常返回空结果
 	hasPending := false
-	for _, m := range targets {
+	for _, m := range pending {
 		if force {
 			hasPending = true
 			break
@@ -596,21 +639,15 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 			break
 		}
 	}
-
 	breaker := s.decisionBreaker(cfg)
 	if !force && hasPending && !breaker.AllowAuto() {
+		if len(results) > 0 {
+			return results, fmt.Errorf("%s", aiUnavailableMessage(AIModelDecision))
+		}
 		return map[string]MessageAIMeta{}, fmt.Errorf("%s", aiUnavailableMessage(AIModelDecision))
 	}
 
-	accountMap := make(map[string]Account)
-	if accs, aErr := store.ListAccounts(); aErr == nil {
-		for _, a := range accs {
-			accountMap[a.ID] = a
-		}
-	}
-
 	questions := buildDecisionQuestions()
-	results := make(map[string]MessageAIMeta)
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	// System 1 单次耗时约 40ms，并发度 6 可在 1 秒内完成 80 封收件箱全量分流
@@ -670,7 +707,7 @@ func (s *MailService) analyzeMessagesSystemOneBounded(ctx context.Context, accou
 		}
 	}
 
-	for _, msg := range targets {
+	for _, msg := range pending {
 		if !force {
 			if ex, ok := existingMap[msg.ID]; ok && ex.DecidedAt > 0 {
 				mu.Lock()
@@ -778,12 +815,12 @@ func (s *MailService) triggerAutoDecisionAsync(accountID string) {
 	if err != nil {
 		return
 	}
-	if !cfg.Enabled || !cfg.AutoAnalyzeOnSync {
-		return
-	}
-	if allow, blocker := s.autoDecisionGate(cfg); !allow {
-		s.noteAIDecisionSkipped(blocker)
-		return
+	aiAllowed := cfg.Enabled && cfg.AutoAnalyzeOnSync
+	if aiAllowed {
+		if allow, blocker := s.autoDecisionGate(cfg); !allow {
+			s.noteAIDecisionSkipped(blocker)
+			aiAllowed = false
+		}
 	}
 	// 已有自动分流任务在执行（可能跨账号）：本次触发直接合并跳过，不同步叠加请求
 	if !s.autoDecisionMu.TryLock() {
@@ -793,12 +830,70 @@ func (s *MailService) triggerAutoDecisionAsync(accountID string) {
 		defer s.autoDecisionMu.Unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if res, err := s.analyzeMessagesSystemOneBounded(ctx, accountID, nil, false, autoDecisionConsecutiveFailureLimit); err == nil && len(res) > 0 {
+		if aiAllowed {
+			if res, err := s.analyzeMessagesSystemOneBounded(ctx, accountID, nil, false, autoDecisionConsecutiveFailureLimit); err == nil && len(res) > 0 {
+				_ = MailUpdated.Broadcast("ai-decision")
+				s.notifyMenuBarSync()
+				s.triggerAutoMenuBarOverviewAsync()
+			}
+			return
+		}
+		// AI 关闭、未开启自动分类或熔断期：仍以 0ms / 零 Token 套用本地确定性规则与新邮件兜底。
+		if count, err := s.applyDeterministicRulesToRecentInbox(accountID); err == nil && count > 0 {
 			_ = MailUpdated.Broadcast("ai-decision")
 			s.notifyMenuBarSync()
 			s.triggerAutoMenuBarOverviewAsync()
 		}
 	}()
+}
+
+// applyDeterministicRulesToRecentInbox 仅使用本地规则层处理最近 80 封收件箱中尚未分类的邮件，绝不发起网络请求。
+func (s *MailService) applyDeterministicRulesToRecentInbox(accountID string) (int, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return 0, err
+	}
+	list, err := store.ListMessages(MessageListQuery{
+		AccountID: accountID,
+		View:      "inbox",
+		Limit:     80,
+	})
+	if err != nil {
+		return 0, err
+	}
+	if len(list) == 0 {
+		return 0, nil
+	}
+	ids := make([]string, len(list))
+	for i, m := range list {
+		ids[i] = m.ID
+	}
+	existingMap, _ := store.GetMessageAIMetaMap(ids)
+	rules, _ := store.ListClassificationRules("")
+	accounts, _ := store.ListAccounts()
+	accountMap := make(map[string]Account, len(accounts))
+	for _, a := range accounts {
+		accountMap[a.ID] = a
+	}
+	now := time.Now().UnixMilli()
+	applied := 0
+	for _, m := range list {
+		if ex, ok := existingMap[m.ID]; ok && ex.DecidedAt > 0 {
+			continue
+		}
+		if rule, ok := matchClassificationRule(rules, m); ok {
+			if err := store.UpsertMessageAIMeta(buildRuleAIMeta(m, rule, now)); err == nil {
+				applied++
+			}
+			continue
+		}
+		if builtinMeta, ok := evaluateBuiltinDeterministicRule(m, accountMap[m.AccountID], existingMap[m.ID], now); ok {
+			if err := store.UpsertMessageAIMeta(builtinMeta); err == nil {
+				applied++
+			}
+		}
+	}
+	return applied, nil
 }
 
 // noteAIDecisionSkipped 记录一次因熔断被跳过的自动分流：

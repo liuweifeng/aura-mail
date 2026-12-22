@@ -309,6 +309,12 @@ func TestRetrieveLocalMailCandidatesEmptyStructuredAndSafeFTS(t *testing.T) {
 	if err := store.UpsertMessageSummaries(msgs); err != nil {
 		t.Fatalf("写入测试邮件失败：%v", err)
 	}
+	if err := store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID: "msg-unread", Category: "action", IntentLabel: "VIP 必看",
+		Priority: "high", DecidedAt: fixedNow.UnixMilli(), DecisionSource: DecisionSourceRuleVIP,
+	}); err != nil {
+		t.Fatalf("写入 VIP 元数据失败：%v", err)
+	}
 
 	empty, err := store.retrieveLocalMailCandidatesAt("acc-search", "   ", 10, fixedNow)
 	if err != nil || len(empty.Candidates) != 0 {
@@ -324,8 +330,8 @@ func TestRetrieveLocalMailCandidatesEmptyStructuredAndSafeFTS(t *testing.T) {
 	}
 
 	vip, err := store.retrieveLocalMailCandidatesAt("acc-search", "is:vip", 10, fixedNow)
-	if err != nil || len(vip.Candidates) != 0 || len(vip.Warnings) == 0 {
-		t.Fatalf("is:vip 兼容占位应无命中并给出警示：err=%v result=%+v", err, vip)
+	if err != nil || len(vip.Candidates) != 1 || vip.Candidates[0].Message.ID != "msg-unread" || len(vip.Warnings) != 0 {
+		t.Fatalf("is:vip 应关联 rule_vip 命中 VIP 邮件且无警示：err=%v result=%+v", err, vip)
 	}
 
 	// FTS5 语法元字符必须被安全剥离，不得导致 SQL/MATCH 语法错误。

@@ -317,10 +317,7 @@ func parseStructuredSearchToken(q *StructuredQuery, prefix, value, rawToken stri
 		case "snoozed":
 			q.IsSnoozed = true
 		case "vip":
-			// 兼容占位：PR-S3-1 的 VIP 规则尚未合入时先保留语法解析，
-			// 不创建 VIP 相关表或列；SQL 层以 1 = 0 占位，避免误把全部邮件当 VIP。
 			q.IsVIP = true
-			q.addWarning("is:vip 依赖 VIP 规则（PR-S3-1），当前版本尚未启用，暂无匹配结果")
 		default:
 			q.addWarning(fmt.Sprintf("未识别的 is: 取值 %q，已作为普通关键词处理", value))
 			q.Keywords = appendUniqueString(q.Keywords, rawToken)
@@ -519,8 +516,8 @@ func buildStructuredSearchPredicate(q StructuredQuery, opts structuredPredicateO
 		add("m.local_snoozed_until != ''")
 	}
 	if q.IsVIP {
-		// 兼容占位：等 PR-S3-1 落地后改为关联 message_ai_meta.decision_source = 'rule_vip'。
-		add("1 = 0")
+		// VIP 语义与本机确定性规则层联动：命中 VIP 规则的邮件会持久化 decision_source = 'rule_vip'。
+		add("EXISTS (SELECT 1 FROM message_ai_meta am WHERE am.message_id = m.id AND am.decision_source = 'rule_vip')")
 	}
 	for _, folder := range q.Folders {
 		add("f.folder_type = ?", folder)
