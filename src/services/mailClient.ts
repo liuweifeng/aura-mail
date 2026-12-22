@@ -61,6 +61,7 @@ import {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendSettings,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -130,6 +131,7 @@ export type {
   SearchRequest,
   SearchResult,
   SendMailInput,
+  SendSettings,
   SyncProgressEvent,
   SyncResult,
   SyncSettings,
@@ -603,6 +605,18 @@ export const mailClient = {
   async updateSyncSettings(settings: SyncSettings): Promise<SyncSettings> {
     if (!isMyGo()) return settings;
     return MailService.updateSyncSettings(settings);
+  },
+
+  async getSendSettings(): Promise<SendSettings> {
+    if (!isMyGo()) {
+      return { undoSendSeconds: 8, warnMissingAttachment: true, warnExternalRecipients: true };
+    }
+    return MailService.getSendSettings();
+  },
+
+  async updateSendSettings(settings: SendSettings): Promise<SendSettings> {
+    if (!isMyGo()) return settings;
+    return MailService.updateSendSettings(settings);
   },
 
   async suggestContacts(accountId: string, query: string): Promise<ContactSuggestion[]> {

@@ -176,6 +176,13 @@ type SyncSettings struct {
 	EnableNotifications bool `json:"enableNotifications"`
 }
 
+// SendSettings 控制发信前防呆与延迟发送缓冲偏好，持久化在 app_meta 的 send_settings 键。
+type SendSettings struct {
+	UndoSendSeconds        int  `json:"undoSendSeconds"`        // 0 关闭；允许 5 / 8（默认）/ 10
+	WarnMissingAttachment  bool `json:"warnMissingAttachment"`  // 正文提到附件但未附附件时提示
+	WarnExternalRecipients bool `json:"warnExternalRecipients"` // 收件人含外部域名时提示
+}
+
 // MenuBarSettings 控制 macOS 顶部菜单栏图标、数字徽标与后台常驻行为。
 type MenuBarSettings struct {
 	Enabled            bool   `json:"enabled"`

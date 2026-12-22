@@ -1067,6 +1067,49 @@ func (s *MailStore) SaveSyncSettings(settings SyncSettings) (SyncSettings, error
 	return settings, err
 }
 
+func defaultSendSettings() SendSettings {
+	return SendSettings{
+		UndoSendSeconds:        8,
+		WarnMissingAttachment:  true,
+		WarnExternalRecipients: true,
+	}
+}
+
+// normalizeSendSettings 仅允许 0（关闭）/5/8/10 秒缓冲，异常值统一回落默认 8 秒。
+func normalizeSendSettings(settings SendSettings) SendSettings {
+	switch settings.UndoSendSeconds {
+	case 0, 5, 8, 10:
+	default:
+		settings.UndoSendSeconds = 8
+	}
+	return settings
+}
+
+// GetSendSettings 读取发信前防呆与延迟发送缓冲偏好（默认 8 秒缓冲 + 两类提醒均开启）。
+func (s *MailStore) GetSendSettings() SendSettings {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	settings := defaultSendSettings()
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM app_meta WHERE key = 'send_settings'`).Scan(&raw); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &settings)
+	}
+	return normalizeSendSettings(settings)
+}
+
+// SaveSendSettings 持久化发信前防呆与延迟发送缓冲偏好。
+func (s *MailStore) SaveSendSettings(settings SendSettings) (SendSettings, error) {
+	settings = normalizeSendSettings(settings)
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return settings, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err = s.db.Exec(`INSERT OR REPLACE INTO app_meta (key, value) VALUES ('send_settings', ?)`, string(raw))
+	return settings, err
+}
+
 func normalizeMenuBarBadgeMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "unread":

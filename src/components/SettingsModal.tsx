@@ -40,6 +40,7 @@ import {
   GraphTokenConnectInput,
   mailClient,
   MenuBarSettings,
+  SendSettings,
   SyncSettings,
 } from '../services/mailClient';
 import { SettingsSection } from './MailSidebar';
@@ -144,6 +145,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     autoOverviewOnSync: true,
     openAtLogin: false,
   });
+  const [sendSettings, setSendSettings] = useState<SendSettings>({
+    undoSendSeconds: 8,
+    warnMissingAttachment: true,
+    warnExternalRecipients: true,
+  });
+  const [savingSendSettings, setSavingSendSettings] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -156,6 +163,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       void mailClient.getSyncSettings().then(setSyncSettings).catch(() => {});
       void mailClient.getMenuBarSettings().then(setMenuBarSettings).catch(() => {});
+      void mailClient.getSendSettings().then(setSendSettings).catch(() => {});
     } else {
       setAccessToken('');
       setEwsPassword('');
@@ -363,6 +371,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onToast('已清理本地附件缓存');
     } finally {
       setClearingCache(null);
+    }
+  };
+
+  const updateSendSettings = async (patch: Partial<SendSettings>) => {
+    if (savingSendSettings) return;
+    const previous = sendSettings;
+    const next = { ...sendSettings, ...patch };
+    setSendSettings(next);
+    setSavingSendSettings(true);
+    try {
+      const saved = await mailClient.updateSendSettings(next);
+      setSendSettings(saved);
+    } catch (err) {
+      setSendSettings(previous);
+      onToast(
+        err instanceof Error ? `保存发信保护设置失败：${err.message}` : '保存发信保护设置失败'
+      );
+    } finally {
+      setSavingSendSettings(false);
     }
   };
 
@@ -1618,6 +1645,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 ))}
+                <div className="space-y-2">
+                  <div className="px-1 text-[12px] font-semibold text-zinc-700">发信保护</div>
+                  <div className="flex items-center justify-between gap-5 rounded-2xl border border-black/[0.08] bg-white px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <div>
+                      <div className="text-[13px] font-semibold text-zinc-900">提示可能遗漏附件</div>
+                      <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
+                        正文提到「附件 / 见附件 / attached」但未添加常规附件时，发送前先确认；引用内容、签名与否定句不会触发。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={sendSettings.warnMissingAttachment}
+                      aria-label="提示可能遗漏附件"
+                      disabled={savingSendSettings}
+                      onClick={() =>
+                        void updateSendSettings({
+                          warnMissingAttachment: !sendSettings.warnMissingAttachment,
+                        })
+                      }
+                      className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-60 ${
+                        sendSettings.warnMissingAttachment ? 'bg-blue-600' : 'bg-zinc-300'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                          sendSettings.warnMissingAttachment ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-between gap-5 rounded-2xl border border-black/[0.08] bg-white px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+                    <div>
+                      <div className="text-[13px] font-semibold text-zinc-900">
+                        提示收件人含外部域名
+                      </div>
+                      <p className="mt-0.5 text-[12px] leading-relaxed text-zinc-500">
+                        收件人包含发件域名之外的邮箱时先确认，密送对象同样会检查；公共邮箱发件账号默认不弹窗，仅在撰写框轻标提示。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={sendSettings.warnExternalRecipients}
+                      aria-label="提示收件人含外部域名"
+                      disabled={savingSendSettings}
+                      onClick={() =>
+                        void updateSendSettings({
+                          warnExternalRecipients: !sendSettings.warnExternalRecipients,
+                        })
+                      }
+                      className={`relative h-5 w-9 shrink-0 rounded-full transition disabled:opacity-60 ${
+                        sendSettings.warnExternalRecipients ? 'bg-blue-600' : 'bg-zinc-300'
+                      }`}
+                    >
+                      <span
+                        className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                          sendSettings.warnExternalRecipients ? 'translate-x-4' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
                 <div className="flex items-center justify-between gap-5 rounded-2xl border border-black/[0.08] bg-white px-4 py-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
                   <div>
                     <div className="text-[13px] font-semibold text-zinc-900">

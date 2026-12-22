@@ -48,6 +48,8 @@ import {
   SendMailInput,
 } from '../services/mailClient';
 import { aiSubjectToApply } from '../services/composeAISubject';
+import { DEFAULT_SEND_GUARD_SETTINGS, evaluateSendGuards } from '../services/sendGuard';
+import type { SendGuardSettings, SendGuardWarning } from '../services/sendGuard';
 import { sanitizeMailHtml } from '../utils/mailReaderTools';
 import {
   isRichHtmlSignature,
@@ -151,8 +153,13 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   const [quotedMessage, setQuotedMessage] = useState<MessageDetail | null>(null);
   const [quoteExpanded, setQuoteExpanded] = useState(true);
   const [includeRichSignature, setIncludeRichSignature] = useState(true);
+  const [guardSettings, setGuardSettings] = useState<SendGuardSettings>({
+    ...DEFAULT_SEND_GUARD_SETTINGS,
+  });
+  const [guardWarnings, setGuardWarnings] = useState<SendGuardWarning[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const guardReturnRef = useRef<HTMLButtonElement>(null);
   const aiPromptInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
   const lastSavedSnapshotRef = useRef<string>('');
@@ -247,6 +254,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     setQuotedMessage(composeCtx?.quotedMessage ?? null);
     setQuoteExpanded(true);
     setIncludeRichSignature(true);
+    setGuardWarnings([]);
     lastSavedSnapshotRef.current = makeSnapshot(
       initAccId,
       initTo,
@@ -277,6 +285,32 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       cancelled = true;
     };
   }, [open]);
+
+  // 读取发信前防呆开关；读取失败时沿用两类提醒均开启的默认值，避免漏提醒
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    void mailClient
+      .getSendSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        setGuardSettings({
+          warnMissingAttachment: settings.warnMissingAttachment,
+          warnExternalRecipients: settings.warnExternalRecipients,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  // 确认浮层出现时默认聚焦「返回检查」，避免连按 Enter 误发送
+  useEffect(() => {
+    if (guardWarnings.length > 0) {
+      requestAnimationFrame(() => guardReturnRef.current?.focus());
+    }
+  }, [guardWarnings]);
 
   // 若回复/转发草稿未预先附带原邮件正文，打开弹窗时按需补拉一次以便展示原文与原附件清单
   useEffect(() => {
@@ -398,6 +432,20 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       includeRichSignature && richSignatureHtml ? wrapSignatureHtmlBlock(richSignatureHtml) : '';
     return `${mainHtml}${sigHtml}`;
   }, [body, cidPreviewMap, editorMode, includeRichSignature, richSignatureHtml]);
+
+  // 公共邮箱发件账号命中外部域收件人时只在撰写框轻标提示，不弹窗打断
+  const externalHint = useMemo(() => {
+    if (!guardSettings.warnExternalRecipients) return null;
+    return evaluateSendGuards({
+      body: '',
+      hasAnyAttachment: true,
+      senderEmail: selectedAccount?.email || '',
+      to: parseEmailList(to),
+      cc: parseEmailList(cc),
+      bcc: parseEmailList(bcc),
+      settings: guardSettings,
+    }).externalHint;
+  }, [guardSettings, selectedAccount?.email, to, cc, bcc]);
 
   if (!open) return null;
 
@@ -695,7 +743,8 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     }
   };
 
-  const handleSend = async () => {
+  const handleSend = async (confirmedByGuard = false) => {
+    if (sending) return;
     if (!selectedAccount) {
       setErrorMsg('请先接入一个邮箱账号');
       return;
@@ -708,6 +757,14 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     const ccList = parseEmailList(cc);
     const bccList = parseEmailList(bcc);
     const attachmentPaths = attachments.map((a) => a.path);
+    const forwardAttachments =
+      mode === 'forward'
+        ? (quotedMessage?.attachments || []).filter((att) => !att.isInline)
+        : [];
+    const hasAnyAttachment =
+      attachmentPaths.length > 0 ||
+      draftAttachmentRefs.length > 0 ||
+      forwardAttachments.length > 0;
 
     if ((mode === 'compose' || mode === 'forward') && toList.length === 0) {
       setErrorMsg('请填写至少一个收件人邮箱');
@@ -720,6 +777,24 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     if (mode !== 'forward' && !body.trim() && attachmentPaths.length === 0) {
       setErrorMsg('请填写邮件正文');
       return;
+    }
+
+    if (!confirmedByGuard) {
+      const evaluation = evaluateSendGuards({
+        body,
+        hasAnyAttachment,
+        hasInlineImages: inlineImages.length > 0,
+        senderEmail: selectedAccount.email || '',
+        to: toList,
+        cc: ccList,
+        bcc: bccList,
+        settings: guardSettings,
+      });
+      if (evaluation.warnings.length > 0) {
+        setErrorMsg(null);
+        setGuardWarnings(evaluation.warnings);
+        return;
+      }
     }
 
     // 渲染 Markdown 为兼容邮件客户端的内联样式 HTML，仅附带正文中实际引用到的内联截图
@@ -811,9 +886,26 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     }
   };
 
+  const cancelSendGuard = () => {
+    setGuardWarnings([]);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
+
+  const confirmSendGuard = () => {
+    setGuardWarnings([]);
+    void handleSend(true);
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Escape' && guardWarnings.length > 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelSendGuard();
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !sending && !isReadOnly) {
       e.preventDefault();
+      if (guardWarnings.length > 0) return;
       void handleSend();
     }
   };
@@ -1007,6 +1099,12 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
               onChange={setBcc}
               placeholder="输入密送邮箱 BCC（可选）…"
             />
+          )}
+
+          {externalHint && (
+            <div className="rounded-xl border border-amber-500/15 bg-amber-50/70 px-3 py-1.5 text-[11px] leading-relaxed text-amber-800">
+              {externalHint}
+            </div>
           )}
 
           <input
@@ -1586,7 +1684,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
             </button>
             <button
               disabled={sending || saving || syncingDraft || isReadOnly || isPaused || !selectedAccount}
-              onClick={handleSend}
+              onClick={() => void handleSend()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {sending ? (
@@ -1600,6 +1698,73 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
         </div>
       </div>
       </div>
+      {guardWarnings.length > 0 && (
+        <div
+          onClick={cancelSendGuard}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              cancelSendGuard();
+            }
+          }}
+          style={{ zIndex: Z_LAYER.modal }}
+          className="fixed inset-0 flex items-center justify-center bg-zinc-950/25 p-4 backdrop-blur-[4px]"
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="compose-send-guard-title"
+            onClick={(e) => e.stopPropagation()}
+            className="glass-capsule w-full max-w-[440px] rounded-2xl border border-black/[0.08] p-5"
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-600">
+                <ShieldAlert className="h-4.5 w-4.5" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div id="compose-send-guard-title" className="text-[14px] font-semibold text-zinc-900">
+                  发送前请确认
+                </div>
+                <p className="mt-0.5 text-[11.5px] leading-relaxed text-zinc-500">
+                  检测到以下可能误发的风险，请返回检查或确认仍要发送。
+                </p>
+              </div>
+            </div>
+            <div className="mt-3 space-y-2">
+              {guardWarnings.map((warning) => (
+                <div
+                  key={warning.kind}
+                  className="rounded-xl border border-amber-500/20 bg-amber-50/70 px-3 py-2"
+                >
+                  <div className="text-[12.5px] font-medium text-amber-900">{warning.title}</div>
+                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-amber-800/90">
+                    {warning.detail}
+                  </p>
+                </div>
+              ))}
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                ref={guardReturnRef}
+                type="button"
+                onClick={cancelSendGuard}
+                className="inline-flex items-center gap-1 rounded-xl border border-black/[0.08] bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-zinc-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+              >
+                返回检查
+              </button>
+              <button
+                type="button"
+                onClick={confirmSendGuard}
+                className="inline-flex items-center gap-1 rounded-xl bg-blue-600 px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-blue-700"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>确认仍要发送</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </Portal>
   );
 };

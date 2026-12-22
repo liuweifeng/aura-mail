@@ -832,6 +832,16 @@ export interface SendMailInput {
   draftId?: string;
 }
 
+/** SendSettings 控制发信前防呆与延迟发送缓冲偏好，持久化在 app_meta 的 send_settings 键。 */
+export interface SendSettings {
+  /** 0 关闭；允许 5 / 8（默认）/ 10 */
+  undoSendSeconds: number;
+  /** 正文提到附件但未附附件时提示 */
+  warnMissingAttachment: boolean;
+  /** 收件人含外部域名时提示 */
+  warnExternalRecipients: boolean;
+}
+
 /** SyncProgressEvent 用于通过 MyGo Event 向前端推送同步进度。 */
 export interface SyncProgressEvent {
   accountId: string;
@@ -1038,6 +1048,8 @@ export const MailService = {
   getOofSettings: bind<[string], OofSettings>("MailService.GetOofSettings", (accountID: string) => [accountID]),
   /** GetPushStatus 返回全部账号当前的实时推送 / 轮询状态。 */
   getPushStatus: bind<[], Record<string, PushStatus>>("MailService.GetPushStatus", () => []),
+  /** GetSendSettings 返回发信前防呆与延迟发送缓冲偏好。 */
+  getSendSettings: bind<[], SendSettings>("MailService.GetSendSettings", () => []),
   /** GetSyncSettings 返回当前的后台自动轮询与新邮件系统通知配置。 */
   getSyncSettings: bind<[], SyncSettings>("MailService.GetSyncSettings", () => []),
   /** GetTodayBriefing 基于本地 SQLite 与 System 1 分流结果毫秒级组装「今日聚焦」简报。 */
@@ -1179,6 +1191,8 @@ export const MailService = {
   updateMenuBarSettings: bind<[MenuBarSettings], MenuBarSettings>("MailService.UpdateMenuBarSettings", (settings: MenuBarSettings) => [settings]),
   /** UpdateMessageCategories 更新单封邮件的颜色分类标签，并在未锁定只读保护时同步回写至 Exchange 服务器。 */
   updateMessageCategories: bind<[string, string[]], string[]>("MailService.UpdateMessageCategories", (messageID: string, categories: string[]) => [messageID, categories]),
+  /** UpdateSendSettings 更新发信前防呆与延迟发送缓冲偏好。 */
+  updateSendSettings: bind<[SendSettings], SendSettings>("MailService.UpdateSendSettings", (settings: SendSettings) => [settings]),
   /** UpdateSyncPolicy 调整账号的滑动同步时间窗与本地正文 LRU 缓存上限。 */
   updateSyncPolicy: bind<[UpdateSyncPolicyInput], Account>("MailService.UpdateSyncPolicy", (input: UpdateSyncPolicyInput) => [input]),
   /** UpdateSyncSettings 更新后台自动轮询间隔与新邮件通知开关。 */

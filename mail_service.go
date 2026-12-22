@@ -620,6 +620,24 @@ func (s *MailService) UpdateSyncSettings(settings SyncSettings) (SyncSettings, e
 	return store.SaveSyncSettings(settings)
 }
 
+// GetSendSettings 返回发信前防呆与延迟发送缓冲偏好。
+func (s *MailService) GetSendSettings() (SendSettings, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SendSettings{}, err
+	}
+	return store.GetSendSettings(), nil
+}
+
+// UpdateSendSettings 更新发信前防呆与延迟发送缓冲偏好。
+func (s *MailService) UpdateSendSettings(settings SendSettings) (SendSettings, error) {
+	store, err := s.ensureStore()
+	if err != nil {
+		return SendSettings{}, err
+	}
+	return store.SaveSendSettings(settings)
+}
+
 // SuggestContacts 合并本地往来联系人与公司 Exchange/Graph 通讯录，提供收件人自动补全。
 func (s *MailService) SuggestContacts(ctx context.Context, accountID, query string) ([]ContactSuggestion, error) {
 	store, err := s.ensureStore()
