@@ -419,7 +419,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       <div
         key={msg.id}
         data-msg-id={msg.id}
-        data-scroll-msg-id={collapsed && group ? (selectedMessageId ?? undefined) : undefined}
+        data-scroll-msg-id={
+          collapsed && group && selected && selectedMessageId && selectedMessageId !== msg.id
+            ? selectedMessageId
+            : undefined
+        }
         draggable
         onDragStart={(e) => handleDragStart(e, msg)}
         onClick={(e) => handleRowClick(e, msg)}

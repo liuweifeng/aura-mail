@@ -63,6 +63,7 @@ import {
   SaveRuleResult,
   SearchRequest,
   SearchResult,
+  StructuredQuery,
   SendMailInput,
   SendSettings,
   SnoozeWokenPayload,
@@ -137,6 +138,7 @@ export type {
   SaveRuleResult,
   SearchRequest,
   SearchResult,
+  StructuredQuery,
   SendMailInput,
   SendSettings,
   SnoozeWokenPayload,
@@ -407,6 +409,14 @@ export const mailClient = {
       };
     }
     return MailService.searchMessages(req);
+  },
+
+  /** 解析结构化搜索语法为轻提示芯片与温和警示（Go 单源解析器，纯本地零 Token）。 */
+  async parseSearchQuery(raw: string): Promise<StructuredQuery> {
+    if (!isMyGo()) {
+      return { raw: raw.trim() };
+    }
+    return MailService.parseSearchQuery(raw);
   },
 
   async toggleLocalStar(messageId: string): Promise<boolean> {
