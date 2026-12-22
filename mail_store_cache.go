@@ -115,12 +115,8 @@ func (s *MailStore) GetCachedBodyChecked(messageID string, summary MessageSummar
 		if _, e := tx.Exec(`UPDATE messages SET body_cached = 0 WHERE id = ?`, messageID); e != nil {
 			return "", "", "", false, e
 		}
-		var accID, subject, senderName, senderEmail, preview string
-		if qErr := tx.QueryRow(`SELECT account_id, subject, sender_name, sender_email, body_preview FROM messages WHERE id = ?`, messageID).
-			Scan(&accID, &subject, &senderName, &senderEmail, &preview); qErr == nil {
-			_, _ = tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID)
-			_, _ = tx.Exec(`INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text) VALUES (?, ?, ?, ?, ?, ?, '')`,
-				messageID, accID, subject, senderName, senderEmail, preview)
+		if ftsErr := resetMessageFTSBodyTx(tx, messageID); ftsErr != nil {
+			return "", "", "", false, ftsErr
 		}
 		if cErr := tx.Commit(); cErr != nil {
 			return "", "", "", false, cErr
@@ -287,8 +283,25 @@ func (s *MailStore) enforceBodyCacheBytes(maxBytes int64) error {
 		if _, err := tx.Exec(`UPDATE messages SET body_cached = 0 WHERE id = ?`, id); err != nil {
 			return err
 		}
+		// 正文被 LRU 淘汰后必须同步清空 FTS 正文列，否则过期正文会继续制造幽灵命中。
+		if err := resetMessageFTSBodyTx(tx, id); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
+}
+
+// resetMessageFTSBodyTx 按 messages 当前元数据重建一条邮件的 FTS 行并把 body_text 置空。
+// 用于正文缓存失效、LRU 淘汰与一键清空缓存后保持 messages_fts 与 message_bodies 同步。
+func resetMessageFTSBodyTx(tx *sql.Tx, messageID string) error {
+	if _, err := tx.Exec(`DELETE FROM messages_fts WHERE message_id = ?`, messageID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`
+INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text)
+SELECT id, account_id, subject, sender_name, sender_email, body_preview, ''
+FROM messages WHERE id = ?`, messageID)
+	return err
 }
 
 // ---- L3 附件元信息与按需本地路径 ----
@@ -505,85 +518,35 @@ func (s *MailStore) SaveAttachmentFile(accountID, messageID, attachmentID, fileN
 
 // ---- 本地搜索 ----
 
-// emailLikeSearchQuery 判断查询词是不是邮箱或邮箱前缀。这类词按地址边界匹配，避免 li@ 命中 ali@。
-func emailLikeSearchQuery(q string) bool {
-	if strings.ContainsAny(q, " \t\r\n") {
-		return false
-	}
-	return strings.IndexByte(q, '@') > 0
-}
-
-func escapeLikePattern(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r == '\\' || r == '%' || r == '_' {
-			b.WriteByte('\\')
-		}
-		b.WriteRune(r)
-	}
-	return b.String()
-}
-
-// localSearchPredicate 构造主题、参与人与正文的匹配条件。
-// 普通关键词仍做子串匹配，并覆盖收件人、抄送和已缓存的密送。
-// 邮箱查询改为地址边界：字段开头，或引号、尖括号、空白和分隔符之后，避免短前缀误命中。
-func localSearchPredicate(query string) (string, []any) {
-	cols := []string{
-		"m.subject",
-		"m.sender_name",
-		"m.sender_email",
-		"m.to_json",
-		"m.cc_json",
-		"COALESCE(b.bcc_json, '')",
-		"m.body_preview",
-		"COALESCE(b.body_text, '')",
-	}
-	var parts []string
-	var args []any
-	if emailLikeSearchQuery(query) {
-		escaped := escapeLikePattern(query)
-		patterns := []string{
-			escaped + "%",
-			"%\"" + escaped + "%",
-			"%<" + escaped + "%",
-			"% " + escaped + "%",
-			"%," + escaped + "%",
-			"%;" + escaped + "%",
-			"%(" + escaped + "%",
-			"%:" + escaped + "%",
-			"%\n" + escaped + "%",
-			"%\t" + escaped + "%",
-		}
-		for _, col := range cols {
-			for _, pattern := range patterns {
-				parts = append(parts, col+" LIKE ? ESCAPE '\\'")
-				args = append(args, pattern)
-			}
-		}
-		return strings.Join(parts, " OR "), args
-	}
-	like := "%" + query + "%"
-	for _, col := range cols {
-		parts = append(parts, col+" LIKE ?")
-		args = append(args, like)
-	}
-	return strings.Join(parts, " OR "), args
-}
-
 func (s *MailStore) SearchLocal(accountID, query string, limit int) ([]MessageSummary, error) {
+	result, err := s.SearchLocalStructured(accountID, query, limit)
+	if err != nil {
+		return nil, err
+	}
+	return result.Matches, nil
+}
+
+// SearchLocalStructured 解析结构化搜索语法并在本地 SQLite 执行秒级检索。
+// 关键词与 to:/from:/subject: 均排除 bcc_json，默认排除 deleted/junk（除非显式 in:deleted / in:junk）。
+func (s *MailStore) SearchLocalStructured(accountID, query string, limit int) (LocalSearchResult, error) {
 	q := strings.TrimSpace(query)
+	parsed := parseStructuredSearchQuery(q)
 	if q == "" {
-		return []MessageSummary{}, nil
+		return LocalSearchResult{Query: parsed, Matches: []MessageSummary{}, Warnings: parsed.Warnings}, nil
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 30
 	}
 
+	predicate, matchArgs := buildStructuredSearchPredicate(parsed, structuredPredicateOptions{
+		IncludeKeywords:    true,
+		IncludeExcluded:    true,
+		ExcludeDeletedJunk: true,
+	})
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	predicate, matchArgs := localSearchPredicate(q)
 	var (
 		rows *sql.Rows
 		err  error
@@ -602,6 +565,7 @@ FROM messages m`
 		args = append(args, matchArgs...)
 		args = append(args, limit)
 		rows, err = s.db.Query(searchColumns+`
+JOIN folders f ON f.id = m.folder_id
 LEFT JOIN message_bodies b ON b.message_id = m.id
 WHERE m.account_id = ?
 	AND (`+predicate+`)
@@ -613,6 +577,7 @@ LIMIT ?`, args...)
 		args = append(args, limit)
 		rows, err = s.db.Query(searchColumns+`
 JOIN accounts a ON a.id = m.account_id
+JOIN folders f ON f.id = m.folder_id
 LEFT JOIN message_bodies b ON b.message_id = m.id
 WHERE a.paused = 0
 	AND (`+predicate+`)
@@ -620,11 +585,15 @@ ORDER BY m.received_at DESC
 LIMIT ?`, args...)
 	}
 	if err != nil {
-		return nil, err
+		return LocalSearchResult{}, err
 	}
 	defer rows.Close()
 
-	return s.scanSearchRows(rows)
+	matches, err := s.scanSearchRows(rows)
+	if err != nil {
+		return LocalSearchResult{}, err
+	}
+	return LocalSearchResult{Query: parsed, Matches: matches, Warnings: parsed.Warnings}, nil
 }
 
 // SearchLocalForMCP 是专供 Local MCP Server 使用的受控本地检索：
@@ -809,6 +778,14 @@ func (s *MailStore) ClearBodyCache() error {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE messages SET body_cached = 0`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM messages_fts`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+INSERT INTO messages_fts (message_id, account_id, subject, sender_name, sender_email, body_preview, body_text)
+SELECT id, account_id, subject, sender_name, sender_email, body_preview, '' FROM messages`); err != nil {
 		return err
 	}
 	return tx.Commit()

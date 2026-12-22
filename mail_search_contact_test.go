@@ -12,7 +12,7 @@ import (
 	"github.com/emersion/go-imap/v2"
 )
 
-func TestSearchLocalMatchesContactOnFromToCcAndBcc(t *testing.T) {
+func TestSearchLocalMatchesContactOnFromToCcAndExcludesBcc(t *testing.T) {
 	store, err := openMailStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("打开数据库失败：%v", err)
@@ -81,8 +81,10 @@ func TestSearchLocalMatchesContactOnFromToCcAndBcc(t *testing.T) {
 		}
 	}
 
-	assertIDs("li@example.com", []string{"m-from", "m-to", "m-cc", "m-bcc", "m-body"}, []string{"m-ali", "m-ali-body", "m-name"})
-	assertIDs("li@", []string{"m-from", "m-to", "m-cc", "m-bcc", "m-body"}, []string{"m-ali", "m-ali-body"})
+	assertIDs("li@example.com", []string{"m-from", "m-to", "m-cc", "m-body"}, []string{"m-bcc", "m-ali", "m-ali-body", "m-name"})
+	assertIDs("li@", []string{"m-from", "m-to", "m-cc", "m-body"}, []string{"m-bcc", "m-ali", "m-ali-body"})
+	assertIDs("to:li@example.com", []string{"m-to", "m-cc"}, []string{"m-from", "m-bcc", "m-body", "m-ali", "m-ali-body"})
+	assertIDs("from:li@example.com", []string{"m-from"}, []string{"m-to", "m-cc", "m-bcc", "m-body", "m-ali", "m-ali-body"})
 	assertIDs("张三", []string{"m-name"}, []string{"m-from", "m-ali"})
 	assertIDs("a_b@example.com", []string{"m-us"}, []string{"m-ux"})
 	assertIDs("周报", []string{"m-name"}, nil)
