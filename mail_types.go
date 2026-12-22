@@ -472,6 +472,57 @@ type LocalSearchResult struct {
 	Warnings []string         `json:"warnings,omitempty"`
 }
 
+// AskMailboxInput 是跨邮件本地 RAG 问答的输入参数：query 为自然语言问题或结构化搜索语法。
+type AskMailboxInput struct {
+	AccountID string `json:"accountId"`
+	Query     string `json:"query"`
+	// RequestID 用于跨 IPC 取消正在进行的问答请求（取消仅中止本次模型调用，不影响本地数据）。
+	RequestID string `json:"requestId,omitempty"`
+}
+
+// AskMailboxCitation 是一条通过白名单校验的引用来源，附带本地回填的真实邮件字段。
+type AskMailboxCitation struct {
+	MessageID   string `json:"messageId"`
+	Ref         string `json:"ref,omitempty"` // 与回答中的 [#n] 对应的送审序号
+	Subject     string `json:"subject"`
+	SenderName  string `json:"senderName"`
+	SenderEmail string `json:"senderEmail,omitempty"`
+	ReceivedAt  int64  `json:"receivedAt"`
+	AccountID   string `json:"accountId"`
+	FolderID    string `json:"folderId,omitempty"`
+	Quote       string `json:"quote,omitempty"`
+}
+
+// AskMailboxFallbackMatch 是本地召回命中的邮件摘要，供 AI 关闭/熔断/失败时降级展示。
+type AskMailboxFallbackMatch struct {
+	MessageID    string   `json:"messageId"`
+	Subject      string   `json:"subject"`
+	SenderName   string   `json:"senderName"`
+	SenderEmail  string   `json:"senderEmail,omitempty"`
+	BodyPreview  string   `json:"bodyPreview,omitempty"`
+	ReceivedAt   int64    `json:"receivedAt"`
+	AccountID    string   `json:"accountId"`
+	FolderID     string   `json:"folderId,omitempty"`
+	Score        float64  `json:"score,omitempty"`
+	MatchSources []string `json:"matchSources,omitempty"`
+}
+
+// AskMailboxResult 是问答结果，包含结构化回答、可溯源引用、降级命中与诚实的隐私/跳数说明。
+type AskMailboxResult struct {
+	Query                  string                    `json:"query"`
+	Mode                   string                    `json:"mode"` // answered | degraded | empty
+	Answer                 string                    `json:"answer"`
+	Citations              []AskMailboxCitation      `json:"citations"`
+	Confidence             string                    `json:"confidence,omitempty"`
+	UnansweredHint         string                    `json:"unansweredHint,omitempty"`
+	FallbackMatches        []AskMailboxFallbackMatch `json:"fallbackMatches"`
+	FilteredSensitiveCount int                       `json:"filteredSensitiveCount"`
+	Warnings               []string                  `json:"warnings,omitempty"`
+	DegradedReason         string                    `json:"degradedReason,omitempty"`
+	Cached                 bool                      `json:"cached,omitempty"`
+	Model                  string                    `json:"model,omitempty"`
+}
+
 // CacheStats 汇总本地四层按需缓存的磁盘与条目占用。
 type CacheStats struct {
 	AccountCount          int   `json:"accountCount"`
