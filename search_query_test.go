@@ -198,8 +198,8 @@ func TestParseStructuredSearchQueryAllSyntax(t *testing.T) {
 	}
 
 	vip := parseStructuredSearchQueryAt("is:vip", now)
-	if !vip.IsVIP || len(vip.Warnings) == 0 || !strings.Contains(vip.Warnings[0], "PR-S3-1") {
-		t.Fatalf("is:vip 兼容占位应被解析并给出警示：%+v", vip)
+	if !vip.IsVIP || len(vip.Warnings) != 0 {
+		t.Fatalf("is:vip 应被解析为 VIP 过滤且不再给出占位警示：%+v", vip)
 	}
 
 	fallback := parseStructuredSearchQueryAt(`foo:bar after:notadate is:bogus has:bogus in:bogus subject:`, now)
@@ -248,6 +248,12 @@ func TestStructuredSearchPredicateUsesParameterPlaceholders(t *testing.T) {
 func TestSearchLocalStructuredFiltersAndFallback(t *testing.T) {
 	store := newSearchTestStore(t)
 	seedSearchFixture(t, store)
+	if err := store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID: "msg-unread-att", Category: "action", IntentLabel: "VIP 必看",
+		Priority: "high", DecidedAt: time.Now().UnixMilli(), DecisionSource: DecisionSourceRuleVIP,
+	}); err != nil {
+		t.Fatalf("写入 VIP 元数据失败：%v", err)
+	}
 
 	assertHits := func(query string, want, forbid []string) LocalSearchResult {
 		t.Helper()
@@ -304,13 +310,10 @@ func TestSearchLocalStructuredFiltersAndFallback(t *testing.T) {
 		t.Fatalf("未知语法应返回警示：%+v", fallback)
 	}
 
-	// is:vip 兼容占位：不返回全部邮件，也不报错。
-	vip := assertHits("is:vip", nil, []string{"msg-unread-att", "msg-read-body", "msg-old"})
-	if len(vip.Matches) != 0 {
-		t.Fatalf("is:vip 尚未启用时不应返回任何邮件，实际 %+v", vip.Matches)
-	}
-	if len(vip.Warnings) == 0 || !strings.Contains(vip.Warnings[0], "PR-S3-1") {
-		t.Fatalf("is:vip 应给出兼容警示：%+v", vip.Warnings)
+	// is:vip 关联本机 VIP 规则的 decision_source='rule_vip'。
+	vip := assertHits("is:vip", []string{"msg-unread-att"}, []string{"msg-read-body", "msg-old"})
+	if len(vip.Warnings) != 0 {
+		t.Fatalf("is:vip 不应再返回占位警示：%+v", vip.Warnings)
 	}
 
 	// 空过滤条件不应退化成整库匹配。
@@ -339,6 +342,12 @@ func TestSearchMessagesCarriesParsedQueryAndWarnings(t *testing.T) {
 	store := newSearchTestStore(t)
 	seedSearchFixture(t, store)
 	svc := &MailService{store: store}
+	if err := store.UpsertMessageAIMeta(MessageAIMeta{
+		MessageID: "msg-unread-att", Category: "action", IntentLabel: "VIP 必看",
+		Priority: "high", DecidedAt: time.Now().UnixMilli(), DecisionSource: DecisionSourceRuleVIP,
+	}); err != nil {
+		t.Fatalf("写入 VIP 元数据失败：%v", err)
+	}
 
 	res, err := svc.SearchMessages(context.Background(), SearchRequest{
 		AccountID:     "acc-search",
@@ -364,8 +373,8 @@ func TestSearchMessagesCarriesParsedQueryAndWarnings(t *testing.T) {
 		Query:     "is:vip",
 		Limit:     10,
 	})
-	if err != nil || len(vipRes.Warnings) == 0 {
-		t.Fatalf("SearchMessages 应透传温和警示：err=%v res=%+v", err, vipRes)
+	if err != nil || len(vipRes.Warnings) != 0 || len(vipRes.LocalMatches) != 1 || vipRes.LocalMatches[0].ID != "msg-unread-att" {
+		t.Fatalf("SearchMessages 应命中 VIP 邮件且无警示：err=%v res=%+v", err, vipRes)
 	}
 
 	parsed := svc.ParseSearchQuery(`from:alice@company.example is:unread`)

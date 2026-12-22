@@ -59,6 +59,7 @@ interface SettingsModalProps {
   onAccountUpdated: (account: Account) => void;
   onCacheStatsUpdated: (stats: CacheStats) => void;
   onToast: (msg: string) => void;
+  onClassificationRulesChanged?: () => void;
 }
 
 type ConnectMode = 'eas' | 'ews' | 'graph-oauth' | 'graph-token' | 'imap';
@@ -76,6 +77,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onAccountUpdated,
   onCacheStatsUpdated,
   onToast,
+  onClassificationRulesChanged,
 }) => {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [remoteImages, updateRemoteImages] = useRemoteImageSettings();
@@ -1763,7 +1765,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {section === 'appearance' && <AppearanceSettingsPanel onToast={onToast} />}
 
             {/* Tab 3: AI 双层推理引擎配置 */}
-            {section === 'ai-roadmap' && <AISettingsPanel onToast={onToast} />}
+            {section === 'ai-roadmap' && (
+              <AISettingsPanel
+                accounts={accounts}
+                onToast={onToast}
+                onClassificationRulesChanged={onClassificationRulesChanged}
+              />
+            )}
 
             {/* Tab: Local MCP Server 与 Agent 接入 */}
             {section === 'mcp' && (

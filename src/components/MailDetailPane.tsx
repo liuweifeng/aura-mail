@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { contactSearchLabel } from '../services/contactSearch';
 import {
   Archive,
+  BellOff,
   Briefcase,
   Building2,
   Calendar,
@@ -49,6 +50,7 @@ import {
   Account,
   AttachmentMeta,
   CategoryPreset,
+  ClassificationRule,
   ContactProfile,
   EmailAddress,
   formatBytes,
@@ -62,6 +64,13 @@ import {
   MessageDetail,
   MessageSummary,
 } from '../services/mailClient';
+import {
+  aiIntentBadgeClass,
+  aiClassificationTitle,
+  correctionScopeAvailable,
+  isFoldActiveForMessage,
+  isVipActiveForMessage,
+} from '../services/classificationRules';
 import { prefetchContactProfiles, useContactProfiles } from '../services/contactProfiles';
 import { useAllowedRemoteImageMessages, useRemoteImageSettings } from '../services/remoteImages';
 import {
@@ -137,6 +146,10 @@ interface MailDetailPaneProps {
   onSaveAttachmentAs?: (att: AttachmentMeta) => void;
   onSearchSender?: (query: string) => void;
   onNotify?: (msg: string) => void;
+  classificationRules?: ClassificationRule[];
+  onToggleVip?: (msg: MessageSummary) => void;
+  onToggleFold?: (msg: MessageSummary, matchType: 'sender_email' | 'sender_domain') => void;
+  onCorrectClassification?: (msg: MessageSummary) => void;
 }
 
 /** 仿 macOS Apple Mail 联系人地址胶囊：点击展开同事名片卡，展示头像、职位部门、办公地/电话、完整邮箱及一键复制/写信。 */
@@ -653,6 +666,10 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   onSaveAttachmentAs,
   onSearchSender,
   onNotify,
+  classificationRules = [],
+  onToggleVip,
+  onToggleFold,
+  onCorrectClassification,
 }) => {
   const [typography] = useTypographySettings();
   const [remoteImages, updateRemoteImages] = useRemoteImageSettings();
@@ -1316,6 +1333,53 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
       onSelect: () => onToggleStar(current.id),
     }
   );
+  if (onToggleVip || onToggleFold || onCorrectClassification) {
+    const currentSummary = current as MessageSummary;
+    const vipActive = isVipActiveForMessage(classificationRules, currentSummary);
+    const foldSenderActive = isFoldActiveForMessage(classificationRules, currentSummary, 'sender_email');
+    const foldDomainActive = isFoldActiveForMessage(classificationRules, currentSummary, 'sender_domain');
+    const senderRuleAvailable = correctionScopeAvailable(currentSummary, 'sender');
+    const domainRuleAvailable = correctionScopeAvailable(currentSummary, 'domain');
+    moreMenuItems.push({ id: 'more-classify-sep', separator: true });
+    if (onToggleVip) {
+      moreMenuItems.push({
+        id: 'more-toggle-vip',
+        label: vipActive ? '取消 VIP' : '设为 VIP（始终待你行动）',
+        icon: (
+          <Star
+            className={`h-3.5 w-3.5 ${vipActive ? 'fill-amber-400 text-amber-400' : ''}`}
+          />
+        ),
+        onSelect: () => onToggleVip(currentSummary),
+      });
+    }
+    if (onToggleFold) {
+      moreMenuItems.push(
+        {
+          id: 'more-fold-sender',
+          label: foldSenderActive ? '取消折叠此发件人通知' : '始终折叠此发件人通知',
+          icon: <BellOff className="h-3.5 w-3.5" />,
+          disabled: !senderRuleAvailable,
+          onSelect: () => onToggleFold(currentSummary, 'sender_email'),
+        },
+        {
+          id: 'more-fold-domain',
+          label: foldDomainActive ? '取消折叠此域名通知' : '始终折叠此域名通知',
+          icon: <BellOff className="h-3.5 w-3.5" />,
+          disabled: !domainRuleAvailable,
+          onSelect: () => onToggleFold(currentSummary, 'sender_domain'),
+        }
+      );
+    }
+    if (onCorrectClassification) {
+      moreMenuItems.push({
+        id: 'more-correct-classification',
+        label: '修正分类…',
+        icon: <Tag className="h-3.5 w-3.5" />,
+        onSelect: () => onCorrectClassification(currentSummary),
+      });
+    }
+  }
   if (onUpdateCategories) {
     moreMenuItems.push({
       id: 'more-categories',
@@ -1996,7 +2060,10 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
                       </span>
                     )}
                     {ai.intentLabel && (
-                      <span className="rounded-full bg-indigo-500/10 px-2 py-0.5 text-[10.5px] font-medium text-indigo-700">
+                      <span
+                        title={aiClassificationTitle(ai)}
+                        className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${aiIntentBadgeClass(ai)}`}
+                      >
                         {ai.intentLabel}
                       </span>
                     )}

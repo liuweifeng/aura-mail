@@ -1,6 +1,7 @@
 import React, { useCallback, useState } from 'react';
 import {
   Archive,
+  BellOff,
   Calendar,
   Check,
   CheckCircle2,
@@ -24,11 +25,13 @@ import {
   ShieldCheck,
   Sparkles,
   Star,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   Account,
+  ClassificationRule,
   Folder,
   formatMailTime,
   getCategoryChipStyle,
@@ -38,6 +41,13 @@ import {
   MessageSummary,
   SearchResult,
 } from '../services/mailClient';
+import {
+  aiIntentBadgeClass,
+  aiClassificationTitle,
+  correctionScopeAvailable,
+  isFoldActiveForMessage,
+  isVipActiveForMessage,
+} from '../services/classificationRules';
 import { useContactProfiles } from '../services/contactProfiles';
 import { searchBodyState, draftsForAccount, localDraftSelectionId } from '../services/listSelection';
 import { useScrollSelectedMessage } from '../hooks/useScrollSelectedMessage';
@@ -92,6 +102,10 @@ interface MailListPaneProps {
   onBatchArchiveLocal?: (ids: string[], archived: boolean) => void;
   onPrintMessage?: (msg: MessageSummary) => void;
   onToast?: (msg: string) => void;
+  classificationRules?: ClassificationRule[];
+  onToggleVip?: (msg: MessageSummary) => void;
+  onToggleFold?: (msg: MessageSummary, matchType: 'sender_email' | 'sender_domain') => void;
+  onCorrectClassification?: (msg: MessageSummary) => void;
 }
 
 const VIEW_LABELS: Record<SidebarView, string> = {
@@ -150,6 +164,10 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
   onBatchArchiveLocal,
   onPrintMessage,
   onToast,
+  classificationRules = [],
+  onToggleVip,
+  onToggleFold,
+  onCorrectClassification,
 }) => {
   const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -504,16 +522,8 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
             <div className="mt-1 flex flex-wrap items-center gap-1">
               {msg.ai?.intentLabel && (
                 <span
-                  title={msg.ai.reason || `AI 智能分类（置信度 ${msg.ai.confidence ?? 0}%）`}
-                  className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${
-                    msg.ai.intentLabel === '系统待办'
-                      ? 'bg-amber-500/12 text-amber-700'
-                      : msg.ai.category === 'action' && msg.ai.priority === 'high'
-                        ? 'bg-rose-500/12 text-rose-700'
-                        : msg.ai.category === 'action'
-                          ? 'bg-blue-500/12 text-blue-700'
-                          : 'bg-black/[0.045] text-zinc-500'
-                  }`}
+                  title={aiClassificationTitle(msg.ai, msg.ai.confidence)}
+                  className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.2 text-[10px] font-medium ${aiIntentBadgeClass(msg.ai)}`}
                 >
                   <Sparkles className="h-2.5 w-2.5 shrink-0" />
                   <span>{msg.ai.intentLabel}</span>
@@ -612,6 +622,11 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
       ];
     }
     const accountWritable = accountCanServerWrite(primary.accountId);
+    const vipActive = isVipActiveForMessage(classificationRules, primary);
+    const foldSenderActive = isFoldActiveForMessage(classificationRules, primary, 'sender_email');
+    const foldDomainActive = isFoldActiveForMessage(classificationRules, primary, 'sender_domain');
+    const senderRuleAvailable = correctionScopeAvailable(primary, 'sender');
+    const domainRuleAvailable = correctionScopeAvailable(primary, 'domain');
     return [
       {
         id: 'open',
@@ -685,6 +700,47 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
         disabled: !accountWritable,
         onSelect: () => onRequestMove(targetMsgs),
       },
+      ...(onToggleVip || onToggleFold || onCorrectClassification
+        ? [{ id: 'classify-sep', separator: true }]
+        : []),
+      ...(onToggleVip
+        ? [
+            {
+              id: 'toggle-vip',
+              label: vipActive ? '取消 VIP' : '设为 VIP（始终待你行动）',
+              icon: <Star className={`h-3.5 w-3.5 ${vipActive ? 'fill-amber-400 text-amber-500' : ''}`} />,
+              onSelect: () => onToggleVip(primary),
+            },
+          ]
+        : []),
+      ...(onToggleFold
+        ? [
+            {
+              id: 'fold-sender',
+              label: foldSenderActive ? '取消折叠此发件人通知' : '始终折叠此发件人通知',
+              icon: <BellOff className="h-3.5 w-3.5" />,
+              disabled: !senderRuleAvailable,
+              onSelect: () => onToggleFold(primary, 'sender_email'),
+            },
+            {
+              id: 'fold-domain',
+              label: foldDomainActive ? '取消折叠此域名通知' : '始终折叠此域名通知',
+              icon: <BellOff className="h-3.5 w-3.5" />,
+              disabled: !domainRuleAvailable,
+              onSelect: () => onToggleFold(primary, 'sender_domain'),
+            },
+          ]
+        : []),
+      ...(onCorrectClassification
+        ? [
+            {
+              id: 'correct-classification',
+              label: '修正分类…',
+              icon: <Tag className="h-3.5 w-3.5" />,
+              onSelect: () => onCorrectClassification(primary),
+            },
+          ]
+        : []),
       { id: 'sep-3', separator: true },
       {
         id: 'copy-sender',
