@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS messages (
 	meeting_json TEXT NOT NULL DEFAULT '',
 	local_archived INTEGER NOT NULL DEFAULT 0,
 	local_snoozed_until TEXT NOT NULL DEFAULT '',
+	local_snoozed_set_at INTEGER NOT NULL DEFAULT 0,
 	body_cached INTEGER NOT NULL DEFAULT 0,
 	is_automated INTEGER NOT NULL DEFAULT 0,
 	source TEXT NOT NULL DEFAULT 'local',
@@ -378,6 +379,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 		return err
 	}
 	if err := ensureTableColumn(s.db, "folders", "server_unread_count", "INTEGER NOT NULL DEFAULT -1"); err != nil {
+		return err
+	}
+	// 稍后处理：旧库增量补列 + 部分索引 + 一次性 RFC3339 规范化迁移（幂等）
+	if err := ensureTableColumn(s.db, "messages", "local_snoozed_until", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if err := ensureTableColumn(s.db, "messages", "local_snoozed_set_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_snoozed_due
+	ON messages(local_snoozed_until)
+	WHERE local_snoozed_until != '' AND local_archived = 0`); err != nil {
+		return fmt.Errorf("创建稍后处理部分索引失败：%w", err)
+	}
+	if err := s.migrateSnoozeUntilRFC3339(time.Now()); err != nil {
 		return err
 	}
 	if _, err := s.db.Exec(`
@@ -828,7 +844,7 @@ func (s *MailStore) ListConversationMessages(accountID, conversationID string, p
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, f.folder_type
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, f.folder_type
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 WHERE m.account_id = ? AND (m.conversation_guid = ? OR m.conversation_id = ?)
@@ -839,7 +855,7 @@ LIMIT 40`, accountID, convGUID, conversationID)
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, f.folder_type
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, f.folder_type
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 WHERE m.account_id = ? AND m.conversation_id = ?
@@ -863,7 +879,7 @@ LIMIT 40`, accountID, conversationID)
 		if err := rows.Scan(
 			&m.ID, &m.AccountID, &m.FolderID, &m.RemoteID, &m.EASRemoteID, &m.ConversationID, &m.ConversationGUID, &m.InternetMessageID,
 			&m.Subject, &m.SenderName, &m.SenderEmail, &toJSON, &ccJSON, &m.ReceivedAt,
-			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &bodyCached, &folderType,
+			&m.BodyPreview, &isRead, &hasAtt, &starred, &m.FlagStatus, &m.Importance, &m.LastVerb, &catsJSON, &meetingJSON, &archived, &m.LocalSnoozedUntil, &m.LocalSnoozedSetAt, &bodyCached, &folderType,
 		); err != nil {
 			return nil, err
 		}
@@ -1007,7 +1023,7 @@ func (s *MailStore) ListUnarchivedSystemTodos(accountID string, limit int) ([]Me
 SELECT m.id, m.account_id, m.folder_id, m.remote_id, m.eas_remote_id, m.conversation_id, m.conversation_guid, m.internet_message_id,
 	m.subject, m.sender_name, m.sender_email, m.to_json, m.cc_json, m.received_at,
 	m.body_preview, m.is_read, m.has_attachments, m.local_starred, m.flag_status, m.importance, m.last_verb, m.categories_json, m.meeting_json, m.local_archived,
-	m.local_snoozed_until, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
+	m.local_snoozed_until, m.local_snoozed_set_at, m.body_cached, (m.eas_remote_id != '') AS has_eas_identity, m.read_state_revision
 FROM messages m
 JOIN folders f ON f.id = m.folder_id
 JOIN accounts a ON a.id = m.account_id

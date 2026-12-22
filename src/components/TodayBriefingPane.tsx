@@ -66,7 +66,7 @@ interface TodayBriefingPaneProps {
   onRunTriage: (force?: boolean) => void;
   onRefresh: () => void;
   onArchiveLocal: (messageId: string) => void;
-  onSnoozeLocal: (messageId: string) => void;
+  onOpenSnoozePicker: (messageId: string, anchorRect?: DOMRect) => void;
   onArchiveGroup: (messageIds: string[]) => void;
   onComposeFollowUp: (item: WaitingFollowUpItem) => void;
   onNotify: (msg: string) => void;
@@ -93,7 +93,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
   onRunTriage,
   onRefresh,
   onArchiveLocal,
-  onSnoozeLocal,
+  onOpenSnoozePicker,
   onArchiveGroup,
   onComposeFollowUp,
   onNotify,
@@ -304,7 +304,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                     >
                       <button
                         type="button"
-                        onClick={() => onSnoozeLocal(msg.id)}
+                        onClick={() => onOpenSnoozePicker(msg.id)}
                         title="稍后处理"
                         aria-label="稍后处理"
                         className="rounded p-1 text-zinc-400 hover:bg-black/[0.06] hover:text-zinc-700"
@@ -396,7 +396,7 @@ export const TodayBriefingPane: React.FC<TodayBriefingPaneProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onSnoozeLocal(item.messageId!)}
+                          onClick={() => onOpenSnoozePicker(item.messageId!)}
                           title="稍后处理"
                           aria-label="稍后处理"
                           className="flex h-7 w-7 items-center justify-center rounded-lg border border-black/[0.06] bg-white text-zinc-400 transition hover:bg-amber-50 hover:text-amber-600"

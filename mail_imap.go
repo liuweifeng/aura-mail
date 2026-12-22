@@ -1141,6 +1141,7 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 	defer cancel()
 
 	var arrived []MessageSummary
+	var newlyStored []MessageSummary
 	var reconciled bool
 	ok := func() bool {
 		unlock := s.lockIMAPAccount(accountID)
@@ -1183,6 +1184,9 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 				return false
 			}
 			for _, msg := range page.Messages {
+				if !known[msg.RemoteID] {
+					newlyStored = append(newlyStored, msg)
+				}
 				if !known[msg.RemoteID] && !msg.IsRead {
 					arrived = append(arrived, msg)
 				}
@@ -1197,6 +1201,7 @@ func (s *MailService) syncIMAPInboxFromIdle(parentCtx context.Context, accountID
 	}
 	// 释放 IMAP 账号锁后再顺带补写待同步状态队列并广播，避免锁序耦合
 	s.flushPendingStatusWrites(ctx, accountID)
+	s.wakeSnoozedByIncoming(newlyStored)
 	if len(arrived) > 0 {
 		s.RefreshDockBadge()
 		s.emitMailUpdated("imap-idle")

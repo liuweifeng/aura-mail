@@ -382,6 +382,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 
 	inboxEASID := easFolderRemoteID(inbox)
 	var newlyArrived []MessageSummary
+	var newlyStored []MessageSummary
 	ok := func() bool {
 		unlock := s.lockEASFolderOp(acc.ID, inbox.ID)
 		defer unlock()
@@ -436,6 +437,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 			return false
 		}
 		for _, m := range inserted {
+			newlyStored = append(newlyStored, m)
 			if !m.IsRead {
 				newlyArrived = append(newlyArrived, m)
 			}
@@ -452,6 +454,7 @@ func (s *MailService) handleEASPushFolderChange(ctx context.Context, store *Mail
 	_ = store.UpdateAccountSyncStatus(acc.ID, "idle", "", time.Now().UnixMilli())
 	// 推送说明外网通道已恢复在线，释放目录锁后顺带安全补写待同步状态队列
 	s.flushPendingStatusWrites(ctx, acc.ID)
+	s.wakeSnoozedByIncoming(newlyStored)
 	s.RefreshDockBadge()
 	s.emitMailUpdated("eas-push")
 	s.triggerAutoDecisionAsync(acc.ID)
