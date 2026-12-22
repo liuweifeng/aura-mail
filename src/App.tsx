@@ -2756,6 +2756,11 @@ export function App() {
     [openMessageFromNotification]
   );
 
+  const handleAskMailbox = useCallback(
+    (query: string) => mailClient.askLocalMailbox({ accountId: activeAccountId, query }),
+    [activeAccountId]
+  );
+
   const handleOpenFullSearch = useCallback(
     (query: string) => openSearchInMainList(query, false),
     [openSearchInMainList]
@@ -3598,7 +3603,7 @@ export function App() {
         }}
       />
 
-      {/* ⌘K 全局命令面板：命令模式 + 结构化搜索 UI（RAG 问答留待 PR-S3-4 接入） */}
+      {/* ⌘K 全局命令面板：命令模式 + 结构化搜索 + 跨邮件本地 RAG 问答（严格 Draft-Only） */}
       <CommandPaletteModal
         open={commandPaletteOpen}
         accounts={accounts}
@@ -3619,6 +3624,7 @@ export function App() {
         onOpenMessage={handleOpenMessageFromPalette}
         onOpenFullSearch={handleOpenFullSearch}
         onSearchServerHistory={handleSearchServerHistory}
+        onAskMailbox={handleAskMailbox}
       />
 
       {/* 安全软删除二次确认弹窗（支持单封与批量） */}

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   Check,
   Clock,
@@ -16,6 +17,7 @@ import {
   RefreshCw,
   Search,
   Settings2,
+  ShieldAlert,
   Sparkles,
   Star,
   X,
@@ -23,6 +25,7 @@ import {
 import { Portal, Z_LAYER } from './FloatingLayer';
 import {
   Account,
+  AskMailboxResult,
   Folder,
   formatMailTime,
   mailClient,
@@ -52,6 +55,19 @@ import {
   type CommandPaletteSettingsSection,
   type CommandPaletteView,
 } from '../services/commandPalette';
+import {
+  collectRagOpenableMessageIds,
+  describeRagResultNotice,
+  describeRagSensitiveNotice,
+  describeRagUnansweredHint,
+  filterRagWarnings,
+  formatRagCitationTime,
+  formatRagConfidence,
+  moveRagActiveIndex,
+  resolveRagEnterAction,
+  resolveRagResultKind,
+  splitAnswerWithCitations,
+} from '../services/ragQa';
 
 const MODE_TABS: { mode: CommandPaletteMode; label: string }[] = [
   { mode: 'command', label: '命令' },
@@ -63,6 +79,31 @@ const MODE_PLACEHOLDERS: Record<CommandPaletteMode, string> = {
   command: '输入命令，或直接输入关键词 / from:… 搜索邮件',
   search: '输入关键词或结构化语法，如 from:alice is:unread has:attachment after:7d',
   ai: '输入问题，按 Enter 用 AI 基于本地邮件回答…',
+};
+
+type AiAskState = {
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  question: string;
+  result: AskMailboxResult | null;
+  error: string | null;
+};
+
+const EMPTY_AI_ASK_STATE: AiAskState = {
+  status: 'idle',
+  question: '',
+  result: null,
+  error: null,
+};
+
+type RagCard = {
+  kind: 'citation' | 'fallback';
+  messageId: string;
+  ref?: string;
+  subject: string;
+  sender: string;
+  senderEmail: string;
+  receivedAt: number;
+  snippet: string;
 };
 
 function PaletteItemIcon({ iconKey }: { iconKey?: CommandPaletteIconKey }) {
@@ -133,9 +174,9 @@ export interface CommandPaletteModalProps {
   onSearchServerHistory: (query: string) => void;
   /**
    * PR-S3-4 跨邮件本地 RAG 问答接入点：仅在用户显式触发（Enter / 底部 AI 项）时调用。
-   * PR-S3-3 不传入该回调，面板展示中性占位且绝不发起任何 AI 请求。
+   * 未传入该回调时面板展示中性占位且绝不发起任何 AI 请求。
    */
-  onAskMailbox?: (query: string) => void;
+  onAskMailbox?: (query: string) => Promise<AskMailboxResult>;
 }
 
 export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
@@ -170,12 +211,15 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const [searchError, setSearchError] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const [aiAsk, setAiAsk] = useState<AiAskState>(EMPTY_AI_ASK_STATE);
+  const [activeCitationIndex, setActiveCitationIndex] = useState(-1);
   const [composing, setComposing] = useState(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const searchSeqRef = useRef(0);
+  const askSeqRef = useRef(0);
   const rawId = useId();
   const idBase = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
   const titleId = `command-palette-title-${idBase}`;
@@ -195,6 +239,77 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       : accounts.find((account) => account.id === activeAccountId)?.label ||
         accounts.find((account) => account.id === activeAccountId)?.email ||
         '当前账号';
+
+  const aiResult = aiAsk.status === 'ready' ? aiAsk.result : null;
+  const aiResultKind = useMemo(() => resolveRagResultKind(aiResult), [aiResult]);
+  const aiOpenableIds = useMemo(() => collectRagOpenableMessageIds(aiResult), [aiResult]);
+  const aiResultNotice = useMemo(() => describeRagResultNotice(aiResult), [aiResult]);
+  const aiSensitiveNotice = useMemo(
+    () => (aiResult ? describeRagSensitiveNotice(aiResult.filteredSensitiveCount) : null),
+    [aiResult]
+  );
+  const aiWarnings = useMemo(
+    () => (aiResult ? filterRagWarnings(aiResult.warnings, aiResult.filteredSensitiveCount) : []),
+    [aiResult]
+  );
+  const aiUnansweredHint = useMemo(() => describeRagUnansweredHint(aiResult), [aiResult]);
+  const aiConfidenceLabel = useMemo(
+    () => (aiResult ? formatRagConfidence(aiResult.confidence) : ''),
+    [aiResult]
+  );
+  const aiAnswerSegments = useMemo(
+    () =>
+      aiResult && aiResultKind === 'answered'
+        ? splitAnswerWithCitations(aiResult.answer, aiResult.citations)
+        : [],
+    [aiResult, aiResultKind]
+  );
+  const aiCards = useMemo<RagCard[]>(() => {
+    if (!aiResult) return [];
+    const out: RagCard[] = [];
+    const seen = new Set<string>();
+    const citations = aiResult.citations ?? [];
+    if (aiResultKind === 'answered' && citations.length > 0) {
+      for (const citation of citations) {
+        const id = (citation.messageId ?? '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          kind: 'citation',
+          messageId: id,
+          ref: citation.ref,
+          subject: (citation.subject ?? '').trim() || '（无主题邮件）',
+          sender:
+            (citation.senderName ?? '').trim() ||
+            (citation.senderEmail ?? '').trim() ||
+            '未知发件人',
+          senderEmail: (citation.senderEmail ?? '').trim(),
+          receivedAt: citation.receivedAt ?? 0,
+          snippet: (citation.quote ?? '').replace(/\s+/g, ' ').trim(),
+        });
+      }
+    }
+    if (out.length === 0) {
+      for (const match of aiResult.fallbackMatches ?? []) {
+        const id = (match.messageId ?? '').trim();
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          kind: 'fallback',
+          messageId: id,
+          subject: (match.subject ?? '').trim() || '（无主题邮件）',
+          sender:
+            (match.senderName ?? '').trim() ||
+            (match.senderEmail ?? '').trim() ||
+            '未知发件人',
+          senderEmail: (match.senderEmail ?? '').trim(),
+          receivedAt: match.receivedAt ?? 0,
+          snippet: (match.bodyPreview ?? '').replace(/\s+/g, ' ').trim(),
+        });
+      }
+    }
+    return out;
+  }, [aiResult, aiResultKind]);
 
   const focusInput = useCallback(() => {
     const el = inputRef.current;
@@ -217,6 +332,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     setSearching(false);
     setActiveIndex(0);
     setAiNotice(null);
+    askSeqRef.current += 1;
+    setAiAsk(EMPTY_AI_ASK_STATE);
+    setActiveCitationIndex(-1);
     setComposing(false);
     composingRef.current = false;
     const frame = window.requestAnimationFrame(() => {
@@ -225,6 +343,7 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     });
     return () => {
       window.cancelAnimationFrame(frame);
+      askSeqRef.current += 1;
       const previous = previousFocusRef.current;
       previousFocusRef.current = null;
       const active = typeof document !== 'undefined' ? document.activeElement : null;
@@ -363,6 +482,19 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeIndex, items, idBase]);
 
+  // AI 结果变化时默认高亮第一张可打开来源卡片，并保持当前高亮卡片在可视区域内。
+  useEffect(() => {
+    setActiveCitationIndex(aiOpenableIds.length > 0 ? 0 : -1);
+  }, [aiOpenableIds]);
+
+  useEffect(() => {
+    if (!open || mode !== 'ai' || activeCitationIndex < 0) return;
+    const el = document.getElementById(
+      `command-palette-ai-card-${idBase}-${activeCitationIndex}`
+    );
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [open, mode, activeCitationIndex, aiOpenableIds, idBase]);
+
   const switchMode = useCallback(
     (target: CommandPaletteMode) => {
       const switched = switchPaletteMode(target, input);
@@ -377,6 +509,9 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
   const clearInput = useCallback(() => {
     setInput('');
     setAiNotice(null);
+    askSeqRef.current += 1;
+    setAiAsk(EMPTY_AI_ASK_STATE);
+    setActiveCitationIndex(-1);
     window.requestAnimationFrame(focusInput);
   }, [focusInput]);
 
@@ -404,16 +539,53 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       setExplicitMode('ai');
       setInput(question);
       setAiNotice(null);
-      if (onAskMailbox) {
-        onAskMailbox(question);
+      window.requestAnimationFrame(focusInput);
+      if (!onAskMailbox) {
+        askSeqRef.current += 1;
+        setAiAsk(EMPTY_AI_ASK_STATE);
+        setActiveCitationIndex(-1);
+        setAiNotice(
+          'AI 问邮箱尚未接入当前面板。当前不会向任何 AI 服务发起请求，可改用本地搜索查看命中。'
+        );
         return;
       }
-      setAiNotice(
-        'AI 问邮箱将在后续版本接入。当前不会向任何 AI 服务发起请求，可改用本地搜索查看命中。'
-      );
-      window.requestAnimationFrame(focusInput);
+      const seq = ++askSeqRef.current;
+      setAiAsk({ status: 'loading', question, result: null, error: null });
+      setActiveCitationIndex(-1);
+      void onAskMailbox(question)
+        .then((result) => {
+          if (seq !== askSeqRef.current) return;
+          setAiAsk({ status: 'ready', question, result, error: null });
+        })
+        .catch((err) => {
+          if (seq !== askSeqRef.current) return;
+          const detail = err instanceof Error ? err.message.trim() : '';
+          setAiAsk({
+            status: 'error',
+            question,
+            result: null,
+            error: detail || 'AI 问答失败，请稍后重试',
+          });
+        });
     },
     [onAskMailbox, focusInput]
+  );
+
+  const cancelAIAsk = useCallback(() => {
+    askSeqRef.current += 1;
+    setAiAsk(EMPTY_AI_ASK_STATE);
+    setActiveCitationIndex(-1);
+    window.requestAnimationFrame(focusInput);
+  }, [focusInput]);
+
+  const openRagMessage = useCallback(
+    (messageId: string) => {
+      const id = messageId.trim();
+      if (!id) return;
+      onClose();
+      onOpenMessage(id);
+    },
+    [onClose, onOpenMessage]
   );
 
   const executeItem = useCallback(
@@ -515,18 +687,41 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         onClose();
         return;
       }
-      if (action.type === 'move') {
-        const next = movePaletteIndex(items, activeIndex, action.delta);
-        if (next >= 0) setActiveIndex(next);
-        return;
-      }
       if (action.type === 'cycle-mode') {
         switchMode(cyclePaletteMode(mode, action.direction));
         return;
       }
       if (mode === 'ai') {
-        const question = explicitAIQuestion(resolved);
-        if (question) requestAI(question);
+        if (action.type === 'move') {
+          if (aiOpenableIds.length > 0) {
+            setActiveCitationIndex((prev) =>
+              moveRagActiveIndex(aiOpenableIds.length, prev, action.delta)
+            );
+          }
+          return;
+        }
+        if (action.type === 'activate') {
+          const question = explicitAIQuestion(resolved) ?? '';
+          const decision = resolveRagEnterAction({
+            loading: aiAsk.status === 'loading',
+            question,
+            askedQuestion: aiAsk.question,
+            hasResult: aiAsk.status === 'ready' && Boolean(aiAsk.result),
+            openableCount: aiOpenableIds.length,
+            activeIndex: activeCitationIndex,
+          });
+          if (decision === 'open') {
+            const targetId = aiOpenableIds[activeCitationIndex];
+            if (targetId) openRagMessage(targetId);
+            return;
+          }
+          if (decision === 'ask') requestAI(question);
+        }
+        return;
+      }
+      if (action.type === 'move') {
+        const next = movePaletteIndex(items, activeIndex, action.delta);
+        if (next >= 0) setActiveIndex(next);
         return;
       }
       const item = activeIndex >= 0 ? items[activeIndex] : undefined;
@@ -543,6 +738,10 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       resolved,
       requestAI,
       executeItem,
+      aiOpenableIds,
+      activeCitationIndex,
+      aiAsk,
+      openRagMessage,
     ]
   );
 
@@ -663,6 +862,8 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
     });
 
   const question = explicitAIQuestion(resolved);
+  const showCitationCards =
+    aiResultKind === 'answered' && (aiResult?.citations?.length ?? 0) > 0;
 
   return (
     <Portal>
@@ -697,12 +898,16 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
               type="text"
               value={input}
               role="combobox"
-              aria-expanded={mode !== 'ai'}
+              aria-expanded={mode !== 'ai' || aiOpenableIds.length > 0}
               aria-controls={mode === 'ai' ? aiPanelId : listboxId}
               aria-activedescendant={
-                mode !== 'ai' && activeIndex >= 0 && items[activeIndex]
-                  ? optionId(activeIndex)
-                  : undefined
+                mode === 'ai'
+                  ? aiOpenableIds.length > 0 && activeCitationIndex >= 0
+                    ? `command-palette-ai-card-${idBase}-${activeCitationIndex}`
+                    : undefined
+                  : activeIndex >= 0 && items[activeIndex]
+                    ? optionId(activeIndex)
+                    : undefined
               }
               aria-autocomplete="list"
               aria-label="命令面板输入"
@@ -784,35 +989,35 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             className="min-h-0 flex-1 overflow-y-auto px-2 py-2"
           >
             {mode === 'ai' ? (
-              <div id={aiPanelId} role="region" aria-label="AI 问邮箱">
-                <div className="mx-auto max-w-[460px] px-4 py-7 text-center">
-                  <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-500/10 text-indigo-600">
-                    <Sparkles className="h-5 w-5" />
-                  </div>
-                  <div className="text-[13px] font-semibold text-zinc-900">AI 问邮箱</div>
-                  {question ? (
-                    <p className="mt-1 text-[12px] text-zinc-600">
-                      按 Enter 用 AI 基于本地邮件回答「{question}」
-                    </p>
-                  ) : (
-                    <p className="mt-1 text-[12px] text-zinc-500">
-                      输入问题后按 Enter 显式触发本地邮件问答，不会随打字自动请求。
-                    </p>
-                  )}
-                  {aiNotice ? (
-                    <p
-                      role="status"
-                      className="mt-3 rounded-xl border border-indigo-500/15 bg-indigo-50/60 px-3 py-2 text-[11.5px] leading-relaxed text-indigo-900"
-                    >
-                      {aiNotice}
-                    </p>
-                  ) : !onAskMailbox ? (
-                    <p className="mt-3 text-[11.5px] leading-relaxed text-zinc-500">
-                      当前版本保留显式触发入口；跨邮件本地 RAG 问答将在后续版本接入，不会向任何 AI
-                      服务发起请求。
-                    </p>
-                  ) : null}
-                  {!onAskMailbox && (
+              <div id={aiPanelId} role="region" aria-label="AI 问邮箱" className="min-h-0">
+                {!onAskMailbox ? (
+                  <div className="mx-auto max-w-[460px] px-4 py-7 text-center">
+                    <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-500/10 text-indigo-600">
+                      <Sparkles className="h-5 w-5" />
+                    </div>
+                    <div className="text-[13px] font-semibold text-zinc-900">AI 问邮箱</div>
+                    {question ? (
+                      <p className="mt-1 text-[12px] text-zinc-600">
+                        按 Enter 用 AI 基于本地邮件回答「{question}」
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-[12px] text-zinc-500">
+                        输入问题后按 Enter 显式触发本地邮件问答，不会随打字自动请求。
+                      </p>
+                    )}
+                    {aiNotice ? (
+                      <p
+                        role="status"
+                        className="mt-3 rounded-xl border border-indigo-500/15 bg-indigo-50/60 px-3 py-2 text-[11.5px] leading-relaxed text-indigo-900"
+                      >
+                        {aiNotice}
+                      </p>
+                    ) : (
+                      <p className="mt-3 text-[11.5px] leading-relaxed text-zinc-500">
+                        当前版本保留显式触发入口；跨邮件本地 RAG 问答将在后续版本接入，不会向任何 AI
+                        服务发起请求。
+                      </p>
+                    )}
                     <button
                       type="button"
                       tabIndex={-1}
@@ -827,8 +1032,293 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
                     >
                       改用本地搜索
                     </button>
-                  )}
-                </div>
+                  </div>
+                ) : aiAsk.status === 'loading' ? (
+                  <div className="mx-auto max-w-[480px] px-4 py-8 text-center">
+                    <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-500/10 text-indigo-600">
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    </div>
+                    <div className="text-[13px] font-semibold text-zinc-900">
+                      正在本地召回并生成回答…
+                    </div>
+                    <p className="mt-1 break-words text-[12px] text-zinc-600">
+                      「{aiAsk.question}」
+                    </p>
+                    <p className="mt-2 text-[11.5px] leading-relaxed text-zinc-500">
+                      只基于本机缓存邮件，最长等待 30 秒；不会向服务器拉取正文，也不会发送或修改邮件。
+                    </p>
+                    <button
+                      type="button"
+                      tabIndex={-1}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={cancelAIAsk}
+                      className="mt-3 rounded-xl border border-black/[0.08] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+                    >
+                      取消本次提问
+                    </button>
+                  </div>
+                ) : aiAsk.status === 'error' ? (
+                  <div className="mx-auto max-w-[480px] px-4 py-7">
+                    <div
+                      role="alert"
+                      className="rounded-2xl border border-rose-500/20 bg-rose-50/70 px-3 py-2.5 text-[12px] text-rose-700"
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium">AI 问答没有完成</div>
+                          <p className="mt-1 break-words leading-relaxed">{aiAsk.error}</p>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="mt-3 flex justify-center gap-2">
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => requestAI(aiAsk.question)}
+                        className="rounded-xl bg-indigo-600 px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-indigo-700"
+                      >
+                        重试
+                      </button>
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setExplicitMode('ai');
+                          setInput(aiAsk.question);
+                          window.requestAnimationFrame(focusInput);
+                        }}
+                        className="rounded-xl border border-black/[0.08] bg-white/80 px-3 py-1.5 text-[12px] font-medium text-zinc-700 transition hover:bg-white"
+                      >
+                        修改问题
+                      </button>
+                    </div>
+                    <p className="mt-3 text-center text-[11px] leading-relaxed text-zinc-500">
+                      本次未生成任何回答，不会发送或修改邮件。
+                    </p>
+                  </div>
+                ) : aiResult ? (
+                  <div className="space-y-2.5 px-1 py-1">
+                    {(aiSensitiveNotice || aiWarnings.length > 0) && (
+                      <div className="space-y-1">
+                        {aiSensitiveNotice && (
+                          <div
+                            role="status"
+                            className="flex items-center gap-1.5 rounded-xl border border-emerald-500/15 bg-emerald-50/60 px-2.5 py-1.5 text-[11px] leading-relaxed text-emerald-800"
+                          >
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                            <span>{aiSensitiveNotice}</span>
+                          </div>
+                        )}
+                        {aiWarnings.map((warning) => (
+                          <div
+                            key={warning}
+                            role="status"
+                            className="rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] leading-relaxed text-amber-800"
+                          >
+                            {warning}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {aiResultKind === 'answered' ? (
+                      <>
+                        <div className="flex flex-wrap items-center gap-1.5 px-1 text-[10.5px]">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/10 px-2 py-0.5 font-medium text-indigo-700">
+                            <Sparkles className="h-3 w-3" />
+                            AI 基于本地邮件回答
+                          </span>
+                          {aiConfidenceLabel && (
+                            <span className="rounded-full bg-black/[0.05] px-2 py-0.5 text-zinc-600">
+                              {aiConfidenceLabel}
+                            </span>
+                          )}
+                          {aiResult.cached && (
+                            <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-emerald-700">
+                              缓存命中 · 0 Token
+                            </span>
+                          )}
+                          <span className="ml-auto min-w-0 max-w-[55%] truncate text-zinc-400">
+                            「{aiAsk.question}」
+                          </span>
+                        </div>
+                        <div className="break-words rounded-2xl border border-black/[0.06] bg-white/75 px-3 py-2.5 text-[12.5px] leading-relaxed text-zinc-800">
+                          {aiAnswerSegments.map((segment, index) =>
+                            segment.kind === 'text' ? (
+                              <React.Fragment key={`ai-text-${index}`}>
+                                {segment.text}
+                              </React.Fragment>
+                            ) : segment.messageId ? (
+                              <button
+                                key={`ai-cite-${index}`}
+                                type="button"
+                                tabIndex={-1}
+                                title="打开引用来源邮件"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => openRagMessage(segment.messageId!)}
+                                className="mx-0.5 inline-flex items-center rounded-md bg-indigo-500/10 px-1 py-0.5 align-baseline text-[11px] font-medium text-indigo-700 transition hover:bg-indigo-500/20"
+                              >
+                                {segment.label}
+                              </button>
+                            ) : (
+                              <span
+                                key={`ai-cite-${index}`}
+                                className="mx-0.5 text-[11px] text-zinc-400"
+                              >
+                                {segment.label}
+                              </span>
+                            )
+                          )}
+                        </div>
+                        {aiUnansweredHint && (
+                          <div
+                            role="note"
+                            className="break-words rounded-xl border border-amber-500/15 bg-amber-50/60 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-amber-900"
+                          >
+                            信息不足说明：{aiUnansweredHint}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div
+                        role="status"
+                        className={`break-words rounded-2xl border px-3 py-2 text-[12px] leading-relaxed ${
+                          aiResultKind === 'degraded'
+                            ? 'border-amber-500/20 bg-amber-50/70 text-amber-900'
+                            : 'border-black/[0.08] bg-white/70 text-zinc-600'
+                        }`}
+                      >
+                        {aiResultNotice}
+                      </div>
+                    )}
+
+                    {aiCards.length > 0 && (
+                      <div>
+                        <div className="mb-1 flex items-center justify-between gap-2 px-1 text-[10.5px] font-medium tracking-wide text-zinc-400">
+                          <span className="truncate">
+                            {showCitationCards
+                              ? `引用来源（${aiCards.length}）`
+                              : '本地命中的相关邮件'}
+                          </span>
+                          <span className="shrink-0">↑↓ 选择 · ↵ 打开</span>
+                        </div>
+                        <div
+                          role="listbox"
+                          aria-label={showCitationCards ? '引用来源' : '本地命中的相关邮件'}
+                          className="space-y-1"
+                        >
+                          {aiCards.map((card) => {
+                            const openableIndex = aiOpenableIds.indexOf(card.messageId);
+                            const active =
+                              openableIndex >= 0 && openableIndex === activeCitationIndex;
+                            return (
+                              <div
+                                key={`${card.kind}-${card.messageId}`}
+                                id={
+                                  openableIndex >= 0
+                                    ? `command-palette-ai-card-${idBase}-${openableIndex}`
+                                    : undefined
+                                }
+                                role="option"
+                                aria-selected={active}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onMouseMove={() => {
+                                  if (openableIndex >= 0 && openableIndex !== activeCitationIndex) {
+                                    setActiveCitationIndex(openableIndex);
+                                  }
+                                }}
+                                onClick={() => openRagMessage(card.messageId)}
+                                className={`cursor-pointer rounded-xl border px-2.5 py-2 transition ${
+                                  active
+                                    ? 'border-indigo-500/30 bg-indigo-500/[0.07]'
+                                    : 'border-black/[0.06] bg-white/70 hover:bg-white'
+                                }`}
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  {card.ref && (
+                                    <span className="shrink-0 rounded bg-indigo-500/10 px-1 py-0.5 text-[10px] font-medium text-indigo-700">
+                                      {card.ref}
+                                    </span>
+                                  )}
+                                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-zinc-900">
+                                    {card.subject}
+                                  </span>
+                                  <span className="shrink-0 text-[10.5px] tabular-nums text-zinc-400">
+                                    {formatRagCitationTime(card.receivedAt) || '时间未知'}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-zinc-500">
+                                  <span className="shrink-0 truncate">{card.sender}</span>
+                                  {card.senderEmail && card.senderEmail !== card.sender && (
+                                    <span className="min-w-0 truncate text-zinc-400">
+                                      {card.senderEmail}
+                                    </span>
+                                  )}
+                                </div>
+                                {card.snippet && (
+                                  <p className="mt-1 line-clamp-2 break-words text-[11.5px] leading-relaxed text-zinc-600">
+                                    {card.snippet}
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="px-1 text-[10.5px] leading-relaxed text-zinc-400">
+                      回答仅基于本机缓存的邮件，可能有遗漏，请点击来源核对原文；本功能严格只读，不会发送或修改邮件。
+                    </p>
+                  </div>
+                ) : (
+                  <div className="mx-auto max-w-[480px] px-4 py-7 text-center">
+                    <div className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-2xl bg-indigo-500/10 text-indigo-600">
+                      <Sparkles className="h-5 w-5" />
+                    </div>
+                    <div className="text-[13px] font-semibold text-zinc-900">
+                      跨邮件本地问答
+                    </div>
+                    {question ? (
+                      <p className="mt-1 break-words text-[12px] text-zinc-600">
+                        按 Enter 用 AI 基于本地缓存邮件回答「{question}」
+                      </p>
+                    ) : (
+                      <p className="mt-1 text-[12px] text-zinc-500">
+                        在输入框写下问题后按 Enter，才会显式请求本地问答，不会随打字自动请求。
+                      </p>
+                    )}
+                    <div className="mt-3 space-y-1 text-left text-[11.5px] leading-relaxed text-zinc-500">
+                      <p>· 只读取本机缓存邮件，不会向服务器拉取正文；邮件会先脱敏再送给模型。</p>
+                      <p>
+                        · 自动排除敏感人事邮件；回答附带可点击引用来源，严格只读、Draft-Only。
+                      </p>
+                    </div>
+                    {aiNotice && (
+                      <p
+                        role="status"
+                        className="mt-3 rounded-xl border border-indigo-500/15 bg-indigo-50/60 px-3 py-2 text-[11.5px] leading-relaxed text-indigo-900"
+                      >
+                        {aiNotice}
+                      </p>
+                    )}
+                    {question && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => requestAI(question)}
+                        className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-[12px] font-medium text-white transition hover:bg-indigo-700"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>用 AI 回答</span>
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             ) : (
               <>
@@ -933,7 +1423,13 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
             </span>
             <span className="inline-flex items-center gap-1">
               <kbd className="rounded bg-black/[0.05] px-1 py-0.5 font-sans">↵</kbd>
-              <span>{mode === 'ai' ? '提问' : '打开'}</span>
+              <span>
+                {mode === 'ai'
+                  ? aiAsk.status === 'ready' && aiOpenableIds.length > 0
+                    ? '打开来源'
+                    : '提问'
+                  : '打开'}
+              </span>
             </span>
             <span className="inline-flex items-center gap-1">
               <kbd className="rounded bg-black/[0.05] px-1 py-0.5 font-sans">Tab</kbd>

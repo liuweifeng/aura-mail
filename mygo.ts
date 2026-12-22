@@ -148,6 +148,57 @@ export interface Account {
   createdAt: number;
 }
 
+/** AskMailboxCitation 是一条通过白名单校验的引用来源，附带本地回填的真实邮件字段。 */
+export interface AskMailboxCitation {
+  messageId: string;
+  /** 与回答中的 [#n] 对应的送审序号 */
+  ref?: string;
+  subject: string;
+  senderName: string;
+  senderEmail?: string;
+  receivedAt: number;
+  accountId: string;
+  folderId?: string;
+  quote?: string;
+}
+
+/** AskMailboxFallbackMatch 是本地召回命中的邮件摘要，供 AI 关闭/熔断/失败时降级展示。 */
+export interface AskMailboxFallbackMatch {
+  messageId: string;
+  subject: string;
+  senderName: string;
+  senderEmail?: string;
+  bodyPreview?: string;
+  receivedAt: number;
+  accountId: string;
+  folderId?: string;
+  score?: number;
+  matchSources?: string[];
+}
+
+/** AskMailboxInput 是跨邮件本地 RAG 问答的输入参数：query 为自然语言问题或结构化搜索语法。 */
+export interface AskMailboxInput {
+  accountId: string;
+  query: string;
+}
+
+/** AskMailboxResult 是问答结果，包含结构化回答、可溯源引用、降级命中与诚实的隐私/跳数说明。 */
+export interface AskMailboxResult {
+  query: string;
+  /** answered | degraded | empty */
+  mode: string;
+  answer: string;
+  citations: AskMailboxCitation[];
+  confidence?: string;
+  unansweredHint?: string;
+  fallbackMatches: AskMailboxFallbackMatch[];
+  filteredSensitiveCount: number;
+  warnings?: string[];
+  degradedReason?: string;
+  cached?: boolean;
+  model?: string;
+}
+
 /** AttachmentMeta 是 L3 附件元信息，仅在用户主动打开/下载时落盘。 */
 export interface AttachmentMeta {
   id: string;
@@ -1056,6 +1107,11 @@ export const MailService = {
    * force=true 为手动触发（今日聚焦「智能分类」/邮件列表快捷分类）：不受熔断限制，并重置熔断状态后立即重试。
    */
   analyzeMessagesSystemOne: bind<[string, string[], boolean], Record<string, MessageAIMeta>>("MailService.AnalyzeMessagesSystemOne", (accountID: string, messageIDs: string[], force: boolean) => [accountID, messageIDs, force]),
+  /**
+   * AskLocalMailbox 执行跨邮件本地 RAG 问答：本地双路混合召回 → 敏感人事过滤 → 脱敏与边界包裹 → 受护栏保护的 AI 生成 → 白名单引用校验。
+   * AI 关闭、熔断、内网隔离拦截或模型失败时降级返回本地命中列表与中性提示，不抛硬错误打断面板。
+   */
+  askLocalMailbox: bind<[AskMailboxInput], AskMailboxResult>("MailService.AskLocalMailbox", (input: AskMailboxInput) => [input]),
   /** BatchDeleteMessages 批量安全软删除（规范化去重后逐封移入服务器「已删除邮件」，部分失败仍返回并触发对账刷新）。 */
   batchDeleteMessages: bind<[BatchDeleteInput], void>("MailService.BatchDeleteMessages", (input: BatchDeleteInput) => [input]),
   /** BatchSetLocalArchived 批量更新多封邮件的本地归档状态，并合并为一次角标刷新与事件广播，避免 N 次重算风暴。 */
