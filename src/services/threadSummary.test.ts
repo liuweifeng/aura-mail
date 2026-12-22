@@ -10,6 +10,7 @@ import {
   threadSummaryDraftSeed,
   threadSummaryHrNotice,
   threadSummaryRefreshLabel,
+  threadSummaryScopeId,
   threadSummarySections,
   threadSummaryStaleNotice,
   threadSummaryThreadId,
@@ -74,6 +75,24 @@ test('会话缓存键优先 conversationGuid，缺失时回落 conversationId', 
     'cid-1'
   );
   assert.equal(threadSummaryThreadId(null), '');
+});
+
+test('同会话混杂有/无 conversationGuid 时按首个非空 guid 归一化，避免切换引用邮件时面板收起', () => {
+  const mixed = [
+    message({ id: 'm-1', conversationGuid: '', conversationId: 'cid-1' }),
+    message({ id: 'm-2', conversationGuid: 'guid-shared', conversationId: 'cid-1' }),
+  ];
+  assert.equal(threadSummaryScopeId(mixed, mixed[0]), 'guid-shared');
+  assert.equal(threadSummaryScopeId([...mixed].reverse(), mixed[0]), 'guid-shared');
+  assert.equal(
+    threadSummaryScopeId([message({ conversationGuid: '', conversationId: 'cid-only' })], null),
+    'cid-only'
+  );
+  assert.equal(
+    threadSummaryScopeId([], { conversationGuid: 'guid-fallback', conversationId: 'cid-1' }),
+    'guid-fallback'
+  );
+  assert.equal(threadSummaryScopeId([], { conversationId: 'cid-1' }), 'cid-1');
 });
 
 test('按钮文案覆盖未缓存、已有缓存与展开态，陈旧时明确提示更新', () => {

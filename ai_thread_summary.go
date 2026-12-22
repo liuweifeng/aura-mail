@@ -22,6 +22,8 @@ const (
 	threadSummaryMaxContextRunes = 12000
 	// threadSummaryMaxTokens 是会话梳理输出 token 上限。
 	threadSummaryMaxTokens = 1400
+	// threadSummaryMaxItemsPerSection 是单个区块（演进/共识/分歧/卡点/待办）落库与渲染的条数上限。
+	threadSummaryMaxItemsPerSection = 5
 	// threadSummaryTimeout 是单次会话梳理请求超时。
 	threadSummaryTimeout = 45 * time.Second
 )
@@ -187,7 +189,7 @@ func chooseThreadSummaryKey(messages []MessageSummary, conversationID, conversat
 	return key
 }
 
-// computeThreadSummaryFingerprint 基于会话标识、参与计算的邮件 ID/时间/正文缓存态与模型、语气生成 sha256 指纹。
+// computeThreadSummaryFingerprint 基于会话标识、参与计算的邮件 ID/时间/正文缓存态与模型、语气、内网隔离模式生成 sha256 指纹。
 func computeThreadSummaryFingerprint(accountID, threadKey string, messages []MessageSummary, cfg AIConfig) string {
 	var sb strings.Builder
 	sb.WriteString(strings.TrimSpace(accountID))
@@ -204,6 +206,8 @@ func computeThreadSummaryFingerprint(accountID, threadKey string, messages []Mes
 	sb.WriteString(strings.TrimSpace(cfg.LLMModel))
 	sb.WriteString("|")
 	sb.WriteString(strings.TrimSpace(cfg.ReplyTone))
+	sb.WriteString("|")
+	sb.WriteString(fmt.Sprintf("%d", boolToInt(cfg.IntranetOnly)))
 	sum := sha256.Sum256([]byte(sb.String()))
 	return hex.EncodeToString(sum[:])
 }
@@ -378,23 +382,28 @@ func (s *MailService) buildThreadSummaryMaterial(store *MailStore, messages []Me
 		wrapped := wrapUntrustedEmailContent(innerHead + redactedBody)
 		block := prefixText + wrapped + suffixText
 		if blockLen := utf8.RuneCountInString(block); blockLen > remaining {
-			// 极端情况下（标题含闭合标签触发转义扩张）以总上下文硬上限兜底
-			block = truncateThreadSummaryRunes(block, remaining)
+			// 极端情况下（正文含大量闭合标签触发转义扩张）本封会超出剩余预算：直接丢弃该尾条，
+			// 避免截断其自身闭合标签；后续更晚邮件同样无预算，直接结束组装。
+			break
 		}
 		sb.WriteString(block)
 		remaining -= utf8.RuneCountInString(block)
 		material.IncludedCount++
 	}
 	material.UserPrompt = sb.String()
-	if utf8.RuneCountInString(material.UserPrompt) > threadSummaryMaxContextRunes {
-		material.UserPrompt = truncateThreadSummaryRunes(material.UserPrompt, threadSummaryMaxContextRunes)
-	}
 	return material
 }
 
 func sanitizeThreadSummaryItems(items []ThreadSummaryItem, whitelist map[string]MessageSummary, withTime, withDraft bool) []ThreadSummaryItem {
-	out := make([]ThreadSummaryItem, 0, len(items))
+	limit := len(items)
+	if limit > threadSummaryMaxItemsPerSection {
+		limit = threadSummaryMaxItemsPerSection
+	}
+	out := make([]ThreadSummaryItem, 0, limit)
 	for _, item := range items {
+		if len(out) >= threadSummaryMaxItemsPerSection {
+			break
+		}
 		text := strings.TrimSpace(item.Text)
 		if text == "" {
 			continue
@@ -484,8 +493,9 @@ func (s *MailService) SummarizeThreadWithAI(ctx context.Context, input Summarize
 		CachedBodyCount: material.CachedBodyCount,
 		TruncatedCount:  material.TruncatedCount,
 		FilteredHRCount: material.FilteredHRCount,
-		ModelName:       strings.TrimSpace(cfg.LLMModel),
-		GeneratedAt:     now,
+		// 零 Token 短路并未真正调用模型，ModelName 留空以避免前端误显示「由模型生成」
+		ModelName:   "",
+		GeneratedAt: now,
 	}
 	if material.IncludedCount == 0 {
 		// 所有子邮件都因敏感人事保护被跳过：不发起任何模型请求，零 Token 返回隐私提示所需计数

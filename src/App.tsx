@@ -120,7 +120,7 @@ import {
 } from './services/commandPalette';
 import {
   shouldEnableThreadSummary,
-  threadSummaryThreadId,
+  threadSummaryScopeId,
 } from './services/threadSummary';
 
 /** 当前屏幕上的行序。列表还没加载好时返回空，避免拿上一份列表的行当邻居。 */
@@ -319,6 +319,10 @@ export function App() {
   const threadSummarySeqRef = useRef(0);
   const threadSummaryKeyRef = useRef('');
   const threadSummaryInFlightRef = useRef<number | null>(null);
+  const threadSummaryTargetRef = useRef<{ accountId: string; conversationId: string }>({
+    accountId: '',
+    conversationId: '',
+  });
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
   const listLoadedKeyRef = useRef(listLoadedKey);
@@ -380,26 +384,45 @@ export function App() {
     };
   }, [selectedSummary?.id]);
 
-  // 会话脉络缓存按当前选中邮件所属会话读取：同一会话内切换邮件不抖动、不重复请求；
-  // 仅在打开会话或切换会话时 0ms 纯本地读取，绝不自动调用模型。
-  const threadSummaryAccountId =
-    selectedSummary && selectedSummary.accountId
-      ? selectedSummary.accountId.trim()
-      : '';
-  const threadSummaryConversationId =
-    selectedSummary
-      ? threadSummaryThreadId(selectedSummary)
-      : '';
+  // 会话脉络缓存按当前邮件详情所属会话读取并归一化：同会话混杂有/无 conversationGuid 时
+  // 按往来列表中首个非空 guid 生成稳定键；详情重载期间保留上一次目标，避免面板抖动。
+  const resolvedThreadSummaryTarget = useMemo(() => {
+    if (!messageDetail) return null;
+    if (!shouldEnableThreadSummary(messageDetail.threadMessages)) {
+      return { accountId: '', conversationId: '' };
+    }
+    const accountId = (messageDetail.accountId || '').trim();
+    const conversationId = threadSummaryScopeId(messageDetail.threadMessages, messageDetail);
+    return {
+      accountId,
+      conversationId: accountId ? conversationId : '',
+    };
+  }, [messageDetail]);
+  if (resolvedThreadSummaryTarget !== null) {
+    const prevTarget = threadSummaryTargetRef.current;
+    if (
+      prevTarget.accountId !== resolvedThreadSummaryTarget.accountId ||
+      prevTarget.conversationId !== resolvedThreadSummaryTarget.conversationId
+    ) {
+      threadSummaryTargetRef.current = resolvedThreadSummaryTarget;
+      threadSummarySeqRef.current += 1;
+      threadSummaryKeyRef.current =
+        resolvedThreadSummaryTarget.accountId && resolvedThreadSummaryTarget.conversationId
+          ? `${resolvedThreadSummaryTarget.accountId}:${resolvedThreadSummaryTarget.conversationId}`
+          : '';
+      setThreadSummary(null);
+      setThreadSummaryError(null);
+      setThreadSummaryLoading(false);
+    }
+  }
+  const threadSummaryAccountId = threadSummaryTargetRef.current.accountId;
+  const threadSummaryConversationId = threadSummaryTargetRef.current.conversationId;
   const threadSummaryScopeKey =
     threadSummaryAccountId && threadSummaryConversationId
       ? `${threadSummaryAccountId}:${threadSummaryConversationId}`
       : '';
   useEffect(() => {
-    const seq = ++threadSummarySeqRef.current;
-    threadSummaryKeyRef.current = threadSummaryScopeKey;
-    setThreadSummary(null);
-    setThreadSummaryError(null);
-    setThreadSummaryLoading(false);
+    const seq = threadSummarySeqRef.current;
     if (!threadSummaryScopeKey || !isDesktopRuntime()) return;
     void mailClient
       .getCachedThreadSummary(threadSummaryAccountId, threadSummaryConversationId)
@@ -2714,7 +2737,7 @@ export function App() {
     const detail = messageDetailRef.current;
     if (!detail || !shouldEnableThreadSummary(detail.threadMessages)) return;
     const accountId = (detail.accountId || '').trim();
-    const conversationId = threadSummaryThreadId(detail);
+    const conversationId = threadSummaryScopeId(detail.threadMessages, detail);
     if (!accountId || !conversationId) return;
     const scope = `${accountId}:${conversationId}`;
     const seq = threadSummarySeqRef.current;

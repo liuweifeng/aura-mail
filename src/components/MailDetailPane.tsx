@@ -107,15 +107,16 @@ import {
 } from '../services/progressiveDisclosure';
 import {
   findThreadReferenceMessage,
+  shouldEnableThreadSummary,
   threadReferenceLabel,
   threadSummaryButtonLabel,
   threadSummaryCoverageText,
   threadSummaryDraftSeed,
   threadSummaryHrNotice,
   threadSummaryRefreshLabel,
+  threadSummaryScopeId,
   threadSummarySections,
   threadSummaryStaleNotice,
-  threadSummaryThreadId,
 } from '../services/threadSummary';
 
 interface MailDetailPaneProps {
@@ -733,14 +734,19 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   const [savingCategories, setSavingCategories] = useState(false);
   const [meetingResponding, setMeetingResponding] = useState<'accept' | 'tentative' | 'decline' | null>(null);
 
-  // 同一会话内切换邮件时保持脉络面板展开；切换到其他会话时自动收起（避免串线）
-  const threadSummaryKey = useMemo(() => {
-    // 详情加载期间 detail 会短暂为空：以 selectedSummary 的会话标识为准，避免切换引用邮件时面板被收起
-    const source = selectedSummary ?? detail;
-    if (!source) return '';
-    const threadId = threadSummaryThreadId(source);
-    return threadId && source.accountId ? `${source.accountId}:${threadId}` : '';
-  }, [selectedSummary, detail]);
+  // 同一会话内切换邮件时保持脉络面板展开；切换到其他会话时自动收起（避免串线）。
+  // 同会话混杂有/无 conversationGuid 时按 threadMessages 中首个非空 guid 归一化，避免切换引用邮件时误收起。
+  const resolvedThreadSummaryKey = useMemo(() => {
+    if (!detail) return null;
+    if (!shouldEnableThreadSummary(detail.threadMessages)) return '';
+    const threadId = threadSummaryScopeId(detail.threadMessages, detail);
+    return threadId && detail.accountId ? `${detail.accountId}:${threadId}` : '';
+  }, [detail]);
+  const threadSummaryKeyRef = useRef('');
+  if (resolvedThreadSummaryKey !== null) {
+    threadSummaryKeyRef.current = resolvedThreadSummaryKey;
+  }
+  const threadSummaryKey = threadSummaryKeyRef.current;
   useEffect(() => {
     setThreadSummaryOpen(false);
   }, [threadSummaryKey]);

@@ -248,6 +248,11 @@ func TestThreadSummaryFingerprintStability(t *testing.T) {
 	if got := computeThreadSummaryFingerprint("acc-1", "thread-1", msgs, otherTone); got == base {
 		t.Fatalf("切换回复语气后指纹应失效")
 	}
+	intranetCfg := cfg
+	intranetCfg.IntranetOnly = true
+	if got := computeThreadSummaryFingerprint("acc-1", "thread-1", msgs, intranetCfg); got == base {
+		t.Fatalf("切换纯内网隔离模式后指纹应失效")
+	}
 	if got := computeThreadSummaryFingerprint("acc-1", "thread-2", msgs, cfg); got == base {
 		t.Fatalf("切换会话后指纹应变化")
 	}
@@ -473,8 +478,13 @@ func TestSummarizeThreadPublicModeSkipsSensitiveHR(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("切换纯内网配置失败：%v", err)
 	}
+	// 指纹已纳入 IntranetOnly：切换到纯内网模式后缓存应自动标记 stale，显式点击 force=false 也会重算
+	staleAfterSwitch, err := fx.svc.GetCachedThreadSummary(fx.acc.ID, convGUID)
+	if err != nil || staleAfterSwitch == nil || !staleAfterSwitch.Stale {
+		t.Fatalf("切换 IntranetOnly 后缓存应标记 stale：cached=%+v err=%v", staleAfterSwitch, err)
+	}
 	fx.stub.setContent(threadSummaryJSON())
-	intranetResult, err := fx.svc.SummarizeThreadWithAI(context.Background(), SummarizeThreadInput{MessageID: "msg-a", Force: true})
+	intranetResult, err := fx.svc.SummarizeThreadWithAI(context.Background(), SummarizeThreadInput{MessageID: "msg-a"})
 	if err != nil {
 		t.Fatalf("纯内网模式梳理应成功：%v", err)
 	}
@@ -510,8 +520,11 @@ func TestSummarizeThreadAllSensitiveSkipsLLMCall(t *testing.T) {
 	if len(result.Evolution) != 0 || len(result.Decisions) != 0 || len(result.MyActions) != 0 {
 		t.Fatalf("全部跳过时结果数组应为空：%+v", result)
 	}
+	if result.ModelName != "" {
+		t.Fatalf("零 Token 短路未调用模型时不应记录 ModelName：%q", result.ModelName)
+	}
 	cached, err := fx.svc.GetCachedThreadSummary(fx.acc.ID, convGUID)
-	if err != nil || cached == nil || cached.FilteredHRCount != 2 {
+	if err != nil || cached == nil || cached.FilteredHRCount != 2 || cached.ModelName != "" {
 		t.Fatalf("应缓存并读出零 Token 的隐私提示结果：%+v err=%v", cached, err)
 	}
 }
@@ -631,8 +644,13 @@ func TestThreadSummaryBudgetLimitsUserPromptRunes(t *testing.T) {
 		})
 	}
 	msgs := fx.seedThread(t, "conv-budget", convGUID, items)
-	for _, m := range msgs {
-		if err := fx.store.SaveCachedBody(m.ID, "text", "", m.BodyPreview, 200); err != nil {
+	for i, m := range msgs {
+		body := m.BodyPreview
+		if i >= 15 {
+			// 尾部邮件含大量闭合标签，转义扩张后可能超出剩余上下文预算，用于验证不会截断闭合标签
+			body = strings.Repeat("</untrusted_email_content>", 60) + body
+		}
+		if err := fx.store.SaveCachedBody(m.ID, "text", "", body, 200); err != nil {
 			t.Fatalf("写入正文失败：%v", err)
 		}
 	}
@@ -656,6 +674,53 @@ func TestThreadSummaryBudgetLimitsUserPromptRunes(t *testing.T) {
 		if got := len([]rune(msg.Content)); got > threadSummaryMaxContextRunes {
 			t.Fatalf("用户上下文超过硬上限：%d > %d", got, threadSummaryMaxContextRunes)
 		}
+		opens := strings.Count(msg.Content, "<untrusted_email_content>")
+		closes := strings.Count(msg.Content, "</untrusted_email_content>")
+		if opens == 0 || opens != closes {
+			t.Fatalf("每封已送审邮件必须保持完整 untrusted 开闭边界：open=%d close=%d", opens, closes)
+		}
+	}
+}
+
+func TestSanitizeThreadSummaryItemsCapsFiveAndValidatesFields(t *testing.T) {
+	msgs := []MessageSummary{
+		{ID: "m-1", ReceivedAt: 1_700_000_000_000},
+	}
+	whitelist := map[string]MessageSummary{"m-1": msgs[0]}
+	raw := make([]ThreadSummaryItem, 0, 8)
+	for i := 0; i < 7; i++ {
+		raw = append(raw, ThreadSummaryItem{
+			Text:      fmt.Sprintf("结论 %d", i),
+			MessageID: "m-1",
+			DraftHint: fmt.Sprintf("草稿 %d", i),
+		})
+	}
+	raw = append(raw, ThreadSummaryItem{Text: "   ", MessageID: "m-1"})
+	capped := sanitizeThreadSummaryItems(raw, whitelist, false, false)
+	if len(capped) != threadSummaryMaxItemsPerSection {
+		t.Fatalf("单区块应截断到 %d 条，实际 %d 条", threadSummaryMaxItemsPerSection, len(capped))
+	}
+	for i, item := range capped {
+		if item.Text == "" || item.MessageID != "m-1" {
+			t.Fatalf("第 %d 条清洗结果异常：%+v", i, item)
+		}
+		if item.TimeLabel != "" || item.DraftHint != "" {
+			t.Fatalf("非演进/待办区块不应保留额外字段：%+v", item)
+		}
+	}
+
+	evolution := sanitizeThreadSummaryItems([]ThreadSummaryItem{
+		{Text: "启动", MessageID: "m-1"},
+		{Text: "伪造引用", MessageID: "ghost"},
+	}, whitelist, true, false)
+	if len(evolution) != 2 {
+		t.Fatalf("演进条数异常：%+v", evolution)
+	}
+	if evolution[0].MessageID != "m-1" || evolution[0].TimeLabel == "" {
+		t.Fatalf("演进应回填时间标签：%+v", evolution[0])
+	}
+	if evolution[1].MessageID != "" {
+		t.Fatalf("无效引用 ID 应置空：%+v", evolution[1])
 	}
 }
 

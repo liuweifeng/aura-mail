@@ -31,6 +31,27 @@ export function threadSummaryThreadId(
   return (detail.conversationId || '').trim();
 }
 
+/**
+ * 会话键归一化：同一会话混杂有/无 conversationGuid 的邮件时，优先取往来列表中首个非空 guid，
+ * 避免在会话内切换引用邮件时键变化导致面板意外收起；列表不可用时回落当前邮件标识。
+ */
+export function threadSummaryScopeId(
+  messages?: MessageSummary[] | null,
+  fallback?: { conversationGuid?: string; conversationId?: string } | null
+): string {
+  if (messages && messages.length > 0) {
+    for (const msg of messages) {
+      const guid = (msg.conversationGuid || '').trim();
+      if (guid) return guid;
+    }
+    for (const msg of messages) {
+      const convId = (msg.conversationId || '').trim();
+      if (convId) return convId;
+    }
+  }
+  return threadSummaryThreadId(fallback);
+}
+
 /** 仅当同一会话存在 2 封及以上往来时才展示「梳理整条会话」入口，单封邮件零视觉噪声。 */
 export function shouldEnableThreadSummary(
   threadMessages?: MessageSummary[] | null
