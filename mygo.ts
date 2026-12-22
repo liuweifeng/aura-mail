@@ -810,10 +810,12 @@ export interface SearchRequest {
 /** SearchResult 返回本地毫秒级命中与服务端历史检索结果。 */
 export interface SearchResult {
   query: string;
+  parsed?: StructuredQuery;
   localMatches: MessageSummary[];
   remoteMatches: MessageSummary[];
   remoteSearched: boolean;
   remoteError?: string;
+  warnings?: string[];
 }
 
 /** SendMailInput 用于发送新邮件（显式人工触发）。 */
@@ -830,6 +832,30 @@ export interface SendMailInput {
   attachmentPaths?: string[];
   inlineAttachments?: InlineAttachmentInput[];
   draftId?: string;
+}
+
+/**
+ * StructuredQuery 是单源结构化搜索语法的解析结果：前端只负责提示与快捷芯片，
+ * 真正的语义与 SQL 映射统一由 Go 后端生成，避免前后端规则漂移。
+ */
+export interface StructuredQuery {
+  raw: string;
+  keywords?: string[];
+  phrases?: string[];
+  excluded?: string[];
+  from?: string[];
+  to?: string[];
+  subject?: string[];
+  hasAttachment?: boolean;
+  isUnread?: boolean;
+  isStarred?: boolean;
+  isArchived?: boolean;
+  isSnoozed?: boolean;
+  isVip?: boolean;
+  folders?: string[];
+  after?: number;
+  before?: number;
+  warnings?: string[];
 }
 
 /** SyncProgressEvent 用于通过 MyGo Event 向前端推送同步进度。 */
@@ -1083,6 +1109,11 @@ export const MailService = {
   openMainWindowFromMenuBar: bind<[string, string], void>("MailService.OpenMainWindowFromMenuBar", (action: string, messageID: string) => [action, messageID]),
   /** OpenServerDraft 将服务器「草稿箱」中的一封远端草稿拉取正文并转换为可编辑的 LocalDraft，支持在撰写窗口直接续写并原地回写服务器。 */
   openServerDraft: bind<[string], LocalDraft>("MailService.OpenServerDraft", (messageID: string) => [messageID]),
+  /**
+   * ParseSearchQuery 解析结构化搜索语法并返回规整后的查询与温和降级警示；
+   * 纯本地纯函数，零网络、零 Token，供前端展示语法提示与快捷芯片。
+   */
+  parseSearchQuery: bind<[string], StructuredQuery>("MailService.ParseSearchQuery", (raw: string) => [raw]),
   /** PickAttachments 打开 macOS 原生文件选择面板选取待发送邮件的本地附件。 */
   pickAttachments: bind<[], OutgoingAttachment[]>("MailService.PickAttachments", () => []),
   /** PrintMailHTML 打开独立邮件打印预览窗并调用 macOS 原生打印面板（WKWebView 不响应前端 window.print()）。 */
