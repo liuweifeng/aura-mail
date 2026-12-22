@@ -59,6 +59,21 @@ export function shouldEnableThreadSummary(
   return Boolean(threadMessages && threadMessages.length > 1);
 }
 
+/**
+ * 计算阅读面板/缓存读取共用的会话作用域键：单封邮件返回空串；
+ * 同一会话内混杂有/无 conversationGuid 时也保持一致，便于面板在切换引用邮件时保持展开。
+ */
+export function threadSummaryScopeKey(
+  accountId: string | null | undefined,
+  messages: MessageSummary[] | null | undefined,
+  fallback?: { conversationGuid?: string; conversationId?: string } | null
+): string {
+  const acc = (accountId || '').trim();
+  if (!acc || !shouldEnableThreadSummary(messages)) return '';
+  const threadId = threadSummaryScopeId(messages, fallback);
+  return threadId ? `${acc}:${threadId}` : '';
+}
+
 /** 折叠条右侧按钮文案：无缓存为「梳理脉络」，已有缓存为「查看脉络」，面板展开时收起。 */
 export function threadSummaryButtonLabel(
   summary?: ThreadAISummary | null,

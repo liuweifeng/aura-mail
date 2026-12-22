@@ -11,6 +11,7 @@ import {
   threadSummaryHrNotice,
   threadSummaryRefreshLabel,
   threadSummaryScopeId,
+  threadSummaryScopeKey,
   threadSummarySections,
   threadSummaryStaleNotice,
   threadSummaryThreadId,
@@ -93,6 +94,24 @@ test('同会话混杂有/无 conversationGuid 时按首个非空 guid 归一化�
     'guid-fallback'
   );
   assert.equal(threadSummaryScopeId([], { conversationId: 'cid-1' }), 'cid-1');
+});
+
+test('会话作用域键：单封为空、同会话切换引用邮件保持稳定、取消后重新打开可重建一致键', () => {
+  const single = [message({ id: 'm-1', conversationGuid: 'guid-single', conversationId: 'cid-1' })];
+  assert.equal(threadSummaryScopeKey('acc-1', single, single[0]), '');
+  assert.equal(threadSummaryScopeKey('', single, single[0]), '');
+  assert.equal(threadSummaryScopeKey('acc-1', undefined, single[0]), '');
+
+  const mixed = [
+    message({ id: 'm-1', conversationGuid: '', conversationId: 'cid-1' }),
+    message({ id: 'm-2', conversationGuid: 'guid-shared', conversationId: 'cid-1' }),
+  ];
+  const keyFromFirst = threadSummaryScopeKey('acc-1', mixed, mixed[0]);
+  const keyFromSecond = threadSummaryScopeKey('acc-1', [...mixed].reverse(), mixed[1]);
+  assert.equal(keyFromFirst, 'acc-1:guid-shared');
+  assert.equal(keyFromSecond, keyFromFirst);
+  // 取消选中清理后重新打开同一会话，仍得到一致键（App 侧据此重新读取缓存并刷新 stale）
+  assert.equal(threadSummaryScopeKey('acc-1', mixed, mixed[0]), keyFromFirst);
 });
 
 test('按钮文案覆盖未缓存、已有缓存与展开态，陈旧时明确提示更新', () => {

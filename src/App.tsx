@@ -120,6 +120,7 @@ import {
 } from './services/commandPalette';
 import {
   shouldEnableThreadSummary,
+  threadSummaryScopeKey,
   threadSummaryScopeId,
 } from './services/threadSummary';
 
@@ -280,9 +281,12 @@ export function App() {
   const [aiUnavailable, setAiUnavailable] = useState<AIUnavailableState | null>(null);
   const [aiRetrying, setAiRetrying] = useState(false);
   const [aiSummarizing, setAiSummarizing] = useState(false);
-  const [threadSummary, setThreadSummary] = useState<ThreadAISummary | null>(null);
-  const [threadSummaryLoading, setThreadSummaryLoading] = useState(false);
-  const [threadSummaryError, setThreadSummaryError] = useState<string | null>(null);
+  const [threadSummaryState, setThreadSummaryState] = useState<{
+    scopeKey: string;
+    summary: ThreadAISummary | null;
+    loading: boolean;
+    error: string | null;
+  }>({ scopeKey: '', summary: null, loading: false, error: null });
   const [mailTranslation, setMailTranslation] = useState<MailTranslation | null>(null);
   const [translationView, setTranslationView] = useState<'original' | 'translated'>('original');
   const [translatingIds, setTranslatingIds] = useState<string[]>([]);
@@ -319,10 +323,7 @@ export function App() {
   const threadSummarySeqRef = useRef(0);
   const threadSummaryKeyRef = useRef('');
   const threadSummaryInFlightRef = useRef<number | null>(null);
-  const threadSummaryTargetRef = useRef<{ accountId: string; conversationId: string }>({
-    accountId: '',
-    conversationId: '',
-  });
+  const threadSummarySummaryEpochRef = useRef(0);
   const messagesRef = useRef(messages);
   const todayBriefingRef = useRef(todayBriefing);
   const listLoadedKeyRef = useRef(listLoadedKey);
@@ -384,57 +385,82 @@ export function App() {
     };
   }, [selectedSummary?.id]);
 
-  // 会话脉络缓存按当前邮件详情所属会话读取并归一化：同会话混杂有/无 conversationGuid 时
-  // 按往来列表中首个非空 guid 生成稳定键；详情重载期间保留上一次目标，避免面板抖动。
-  const resolvedThreadSummaryTarget = useMemo(() => {
-    if (!messageDetail) return null;
-    if (!shouldEnableThreadSummary(messageDetail.threadMessages)) {
-      return { accountId: '', conversationId: '' };
-    }
-    const accountId = (messageDetail.accountId || '').trim();
-    const conversationId = threadSummaryScopeId(messageDetail.threadMessages, messageDetail);
-    return {
-      accountId,
-      conversationId: accountId ? conversationId : '',
-    };
-  }, [messageDetail]);
-  if (resolvedThreadSummaryTarget !== null) {
-    const prevTarget = threadSummaryTargetRef.current;
+  // 会话脉络状态统一在事件回调/effect 中维护，render 阶段保持纯函数（不写 ref、不 setState）。
+  const clearThreadSummary = useCallback(() => {
+    threadSummarySeqRef.current += 1;
+    threadSummaryKeyRef.current = '';
+    threadSummaryInFlightRef.current = null;
+    threadSummarySummaryEpochRef.current += 1;
+    setThreadSummaryState({ scopeKey: '', summary: null, loading: false, error: null });
+  }, []);
+
+  const beginThreadSummary = useCallback((accountId: string, conversationId: string) => {
+    const scopeKey = accountId && conversationId ? `${accountId}:${conversationId}` : '';
     if (
-      prevTarget.accountId !== resolvedThreadSummaryTarget.accountId ||
-      prevTarget.conversationId !== resolvedThreadSummaryTarget.conversationId
+      scopeKey &&
+      threadSummaryKeyRef.current === scopeKey &&
+      threadSummaryInFlightRef.current === threadSummarySeqRef.current
     ) {
-      threadSummaryTargetRef.current = resolvedThreadSummaryTarget;
-      threadSummarySeqRef.current += 1;
-      threadSummaryKeyRef.current =
-        resolvedThreadSummaryTarget.accountId && resolvedThreadSummaryTarget.conversationId
-          ? `${resolvedThreadSummaryTarget.accountId}:${resolvedThreadSummaryTarget.conversationId}`
-          : '';
-      setThreadSummary(null);
-      setThreadSummaryError(null);
-      setThreadSummaryLoading(false);
+      // 同一会话梳理进行中：不打断正在进行的请求
+      return;
     }
-  }
-  const threadSummaryAccountId = threadSummaryTargetRef.current.accountId;
-  const threadSummaryConversationId = threadSummaryTargetRef.current.conversationId;
-  const threadSummaryScopeKey =
-    threadSummaryAccountId && threadSummaryConversationId
-      ? `${threadSummaryAccountId}:${threadSummaryConversationId}`
-      : '';
-  useEffect(() => {
-    const seq = threadSummarySeqRef.current;
-    if (!threadSummaryScopeKey || !isDesktopRuntime()) return;
+    const token = ++threadSummarySeqRef.current;
+    const summaryEpoch = threadSummarySummaryEpochRef.current;
+    threadSummaryKeyRef.current = scopeKey;
+    setThreadSummaryState((prev) => {
+      if (prev.scopeKey === scopeKey) {
+        if (prev.error === null) return prev;
+        return { ...prev, error: null };
+      }
+      return { scopeKey, summary: null, loading: scopeKey !== '', error: null };
+    });
+    if (!scopeKey || !isDesktopRuntime()) return;
     void mailClient
-      .getCachedThreadSummary(threadSummaryAccountId, threadSummaryConversationId)
+      .getCachedThreadSummary(accountId, conversationId)
       .then((cached) => {
-        if (threadSummarySeqRef.current !== seq) return;
-        setThreadSummary(cached);
+        if (
+          threadSummarySeqRef.current !== token ||
+          threadSummarySummaryEpochRef.current !== summaryEpoch
+        ) {
+          return;
+        }
+        setThreadSummaryState({ scopeKey, summary: cached, loading: false, error: null });
       })
       .catch(() => {
-        if (threadSummarySeqRef.current !== seq) return;
-        setThreadSummary(null);
+        if (
+          threadSummarySeqRef.current !== token ||
+          threadSummarySummaryEpochRef.current !== summaryEpoch
+        ) {
+          return;
+        }
+        setThreadSummaryState((prev) =>
+          prev.scopeKey === scopeKey
+            ? { ...prev, loading: false }
+            : { scopeKey, summary: null, loading: false, error: null }
+        );
       });
-  }, [threadSummaryScopeKey, threadSummaryAccountId, threadSummaryConversationId]);
+  }, []);
+
+  // 取消选中（切换到本地草稿、清空选中或关闭列表）时清理会话脉络状态，避免残留到下一次打开
+  useEffect(() => {
+    if (!selectedSummary) clearThreadSummary();
+  }, [selectedSummary, clearThreadSummary]);
+
+  // 仅在当前详情属于该会话时向阅读面板暴露脉络状态，避免切换会话瞬间串用旧缓存
+  const detailThreadSummaryScopeKey = useMemo(() => {
+    if (!messageDetail) return '';
+    return threadSummaryScopeKey(
+      messageDetail.accountId,
+      messageDetail.threadMessages,
+      messageDetail
+    );
+  }, [messageDetail]);
+  const threadSummaryScopeMatched =
+    detailThreadSummaryScopeKey !== '' &&
+    threadSummaryState.scopeKey === detailThreadSummaryScopeKey;
+  const threadSummary = threadSummaryScopeMatched ? threadSummaryState.summary : null;
+  const threadSummaryLoading = threadSummaryScopeMatched ? threadSummaryState.loading : false;
+  const threadSummaryError = threadSummaryScopeMatched ? threadSummaryState.error : null;
 
   const scopeKey = listSelectionKey({
     accountId: activeAccountId,
@@ -1149,6 +1175,16 @@ export function App() {
         setSelectedSummary(mergedDetail);
         messageDetailRef.current = mergedDetail;
         selectedSummaryRef.current = mergedDetail;
+        // 详情加载成功后统一初始化/刷新会话脉络缓存（同一会话重新打开也会刷新 stale 状态）
+        const threadAccountID = (mergedDetail.accountId || '').trim();
+        const threadConversationID = shouldEnableThreadSummary(mergedDetail.threadMessages)
+          ? threadSummaryScopeId(mergedDetail.threadMessages, mergedDetail)
+          : '';
+        if (threadAccountID && threadConversationID) {
+          beginThreadSummary(threadAccountID, threadConversationID);
+        } else {
+          clearThreadSummary();
+        }
         // 详情里的收件人/抄送可能刚从 GetItem 回填。仅写回当前邮件与后端确认的跨文件夹副本 ID。
         const patchRecipients = (m: MessageSummary): MessageSummary =>
           patchSummaryRecipients(m, mergedDetail);
@@ -1192,6 +1228,8 @@ export function App() {
         setCacheStats(stats);
       } catch (err) {
         if (reqId !== detailReqIdRef.current) return;
+        // 详情加载失败时清理会话脉络状态，避免残留上一次会话的摘要
+        clearThreadSummary();
         setDetailError(err instanceof Error ? err.message : '按需拉取正文失败');
       } finally {
         if (reqId === detailReqIdRef.current) {
@@ -1199,7 +1237,7 @@ export function App() {
         }
       }
     },
-    [mergeReadCommit, showToast]
+    [mergeReadCommit, showToast, beginThreadSummary, clearThreadSummary]
   );
 
   const loadDetailRef = useRef(loadMessageDetail);
@@ -2741,25 +2779,41 @@ export function App() {
     if (!accountId || !conversationId) return;
     const scope = `${accountId}:${conversationId}`;
     const seq = threadSummarySeqRef.current;
+    if (threadSummaryKeyRef.current !== scope) return;
     if (threadSummaryInFlightRef.current === seq) return;
     threadSummaryInFlightRef.current = seq;
-    setThreadSummaryError(null);
-    setThreadSummaryLoading(true);
+    threadSummarySummaryEpochRef.current += 1;
+    setThreadSummaryState((prev) =>
+      prev.scopeKey === scope
+        ? { ...prev, loading: true, error: null }
+        : { scopeKey: scope, summary: null, loading: true, error: null }
+    );
     try {
       const result = await mailClient.summarizeThreadWithAI(detail.id, force);
       if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
-      setThreadSummary(result);
+      setThreadSummaryState({ scopeKey: scope, summary: result, loading: false, error: null });
     } catch (err) {
       if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
-      setThreadSummaryError(
-        err instanceof Error ? err.message : '整条会话脉络梳理失败，请稍后重试'
-      );
+      const message = err instanceof Error ? err.message : '整条会话脉络梳理失败，请稍后重试';
+      // 失败时保留旧缓存（若缓存读取尚未完成则补读一次本地缓存），不影响用户继续阅读
+      let cached: ThreadAISummary | null = null;
+      if (isDesktopRuntime()) {
+        try {
+          cached = await mailClient.getCachedThreadSummary(accountId, conversationId);
+        } catch {
+          cached = null;
+        }
+      }
+      if (threadSummarySeqRef.current !== seq || threadSummaryKeyRef.current !== scope) return;
+      setThreadSummaryState((prev) => ({
+        scopeKey: scope,
+        summary: cached ?? (prev.scopeKey === scope ? prev.summary : null),
+        loading: false,
+        error: message,
+      }));
     } finally {
       if (threadSummaryInFlightRef.current === seq) {
         threadSummaryInFlightRef.current = null;
-      }
-      if (threadSummarySeqRef.current === seq) {
-        setThreadSummaryLoading(false);
       }
     }
   }, []);

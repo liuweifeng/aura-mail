@@ -107,14 +107,13 @@ import {
 } from '../services/progressiveDisclosure';
 import {
   findThreadReferenceMessage,
-  shouldEnableThreadSummary,
   threadReferenceLabel,
   threadSummaryButtonLabel,
   threadSummaryCoverageText,
   threadSummaryDraftSeed,
   threadSummaryHrNotice,
   threadSummaryRefreshLabel,
-  threadSummaryScopeId,
+  threadSummaryScopeKey,
   threadSummarySections,
   threadSummaryStaleNotice,
 } from '../services/threadSummary';
@@ -738,18 +737,17 @@ export const MailDetailPane: React.FC<MailDetailPaneProps> = ({
   // 同会话混杂有/无 conversationGuid 时按 threadMessages 中首个非空 guid 归一化，避免切换引用邮件时误收起。
   const resolvedThreadSummaryKey = useMemo(() => {
     if (!detail) return null;
-    if (!shouldEnableThreadSummary(detail.threadMessages)) return '';
-    const threadId = threadSummaryScopeId(detail.threadMessages, detail);
-    return threadId && detail.accountId ? `${detail.accountId}:${threadId}` : '';
+    return threadSummaryScopeKey(detail.accountId, detail.threadMessages, detail);
   }, [detail]);
-  const threadSummaryKeyRef = useRef('');
-  if (resolvedThreadSummaryKey !== null) {
-    threadSummaryKeyRef.current = resolvedThreadSummaryKey;
-  }
-  const threadSummaryKey = threadSummaryKeyRef.current;
+  const lastThreadSummaryKeyRef = useRef('');
   useEffect(() => {
+    // 详情加载期间 detail 暂为空（resolvedThreadSummaryKey === null），保留当前会话键；
+    // 仅当会话键实际变化时收起面板，避免同会话切换引用邮件时误收起。
+    if (resolvedThreadSummaryKey === null) return;
+    if (lastThreadSummaryKeyRef.current === resolvedThreadSummaryKey) return;
+    lastThreadSummaryKeyRef.current = resolvedThreadSummaryKey;
     setThreadSummaryOpen(false);
-  }, [threadSummaryKey]);
+  }, [resolvedThreadSummaryKey]);
 
   // 正文内查找（⌘F）状态（含中文输入法 IME 组合态保护）
   const [findOpen, setFindOpen] = useState(false);
