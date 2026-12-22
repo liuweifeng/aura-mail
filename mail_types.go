@@ -223,6 +223,109 @@ type SendSettings struct {
 	WarnExternalRecipients bool `json:"warnExternalRecipients"` // 收件人含外部域名时提示
 }
 
+// SendQueueState 表示延迟发送队列条目的生命周期状态：queued -> canceled | dispatching -> sent | failed。
+type SendQueueState string
+
+const (
+	SendQueueStateQueued      SendQueueState = "queued"
+	SendQueueStateCanceled    SendQueueState = "canceled"
+	SendQueueStateDispatching SendQueueState = "dispatching"
+	SendQueueStateSent        SendQueueState = "sent"
+	SendQueueStateFailed      SendQueueState = "failed"
+)
+
+// EnqueueSendInput 是前端显式触发延迟发送的统一入队载荷，统一承载发送、回复、回复全部与转发。
+type EnqueueSendInput struct {
+	Kind              string                  `json:"kind"` // send | reply | reply-all | forward
+	IdempotencyKey    string                  `json:"idempotencyKey"`
+	SendMailInput     *SendMailInput          `json:"sendMailInput,omitempty"`
+	ReplyMailInput    *ReplyMailInput         `json:"replyMailInput,omitempty"`
+	ForwardMailInput  *ForwardMailInput       `json:"forwardMailInput,omitempty"`
+	Attachments       []OutgoingAttachment    `json:"attachments,omitempty"`       // 撤销恢复用本地附件元信息
+	InlineAttachments []InlineAttachmentInput `json:"inlineAttachments,omitempty"` // 撤销恢复用内联图元信息
+	DraftBody         *string                 `json:"draftBody,omitempty"`         // 撤销恢复用的原始编辑区正文（指向空串表示显式空正文，nil 才回落到载荷正文）
+}
+
+// PendingSendItem 是延迟发送队列的后端完整条目（含原始载荷，仅保存在本机内存，不落盘自动续发）。
+type PendingSendItem struct {
+	ID                string                  `json:"id"`
+	IdempotencyKey    string                  `json:"idempotencyKey"`
+	Kind              string                  `json:"kind"` // send | reply | reply-all | forward
+	AccountID         string                  `json:"accountId"`
+	DraftID           string                  `json:"draftId"`
+	MessageID         string                  `json:"messageId,omitempty"`
+	ReplyAll          bool                    `json:"replyAll,omitempty"`
+	Subject           string                  `json:"subject"`
+	ToSummary         []string                `json:"toSummary"`
+	SendAtMs          int64                   `json:"sendAtMs"`
+	CreatedAtMs       int64                   `json:"createdAtMs"`
+	DispatchedAtMs    int64                   `json:"dispatchedAtMs,omitempty"`
+	State             SendQueueState          `json:"state"`
+	Error             string                  `json:"error,omitempty"`
+	Attachments       []OutgoingAttachment    `json:"attachments,omitempty"`
+	InlineAttachments []InlineAttachmentInput `json:"inlineAttachments,omitempty"`
+	SendMailInput     *SendMailInput          `json:"sendMailInput,omitempty"`
+	ReplyMailInput    *ReplyMailInput         `json:"replyMailInput,omitempty"`
+	ForwardMailInput  *ForwardMailInput       `json:"forwardMailInput,omitempty"`
+}
+
+// PendingSendView 是前端可见的脱敏队列条目视图，不含正文与附件二进制。
+type PendingSendView struct {
+	ID                string                  `json:"id"`
+	IdempotencyKey    string                  `json:"idempotencyKey,omitempty"`
+	Kind              string                  `json:"kind"`
+	AccountID         string                  `json:"accountId"`
+	DraftID           string                  `json:"draftId"`
+	MessageID         string                  `json:"messageId,omitempty"`
+	ReplyAll          bool                    `json:"replyAll,omitempty"`
+	Subject           string                  `json:"subject"`
+	ToSummary         []string                `json:"toSummary"`
+	SendAtMs          int64                   `json:"sendAtMs"`
+	CreatedAtMs       int64                   `json:"createdAtMs"`
+	DispatchedAtMs    int64                   `json:"dispatchedAtMs,omitempty"`
+	State             SendQueueState          `json:"state"`
+	Error             string                  `json:"error,omitempty"`
+	Attachments       []OutgoingAttachment    `json:"attachments,omitempty"`
+	InlineAttachments []InlineAttachmentInput `json:"inlineAttachments,omitempty"`
+}
+
+// QueuedSendSnapshot 是撤销延迟发送时返回的可恢复撰写快照（含收件人、正文与附件元信息）。
+type QueuedSendSnapshot struct {
+	Kind              string                  `json:"kind"`
+	AccountID         string                  `json:"accountId"`
+	DraftID           string                  `json:"draftId"`
+	MessageID         string                  `json:"messageId,omitempty"`
+	ReplyAll          bool                    `json:"replyAll,omitempty"`
+	To                []string                `json:"to,omitempty"`
+	Cc                []string                `json:"cc,omitempty"`
+	Bcc               []string                `json:"bcc,omitempty"`
+	Subject           string                  `json:"subject"`
+	Body              string                  `json:"body"`
+	BodyHTML          string                  `json:"bodyHtml,omitempty"`
+	Importance        string                  `json:"importance,omitempty"`
+	AttachmentPaths   []string                `json:"attachmentPaths,omitempty"`
+	Attachments       []OutgoingAttachment    `json:"attachments,omitempty"`
+	InlineAttachments []InlineAttachmentInput `json:"inlineAttachments,omitempty"`
+}
+
+// CancelSendResult 是撤销延迟发送的结果；进入 dispatching 后 cancelled 为 false 并附带中文提示。
+type CancelSendResult struct {
+	Cancelled bool                `json:"cancelled"`
+	Reason    string              `json:"reason,omitempty"`
+	QueueID   string              `json:"queueId"`
+	DraftID   string              `json:"draftId,omitempty"`
+	Draft     *LocalDraft         `json:"draft,omitempty"`
+	Snapshot  *QueuedSendSnapshot `json:"snapshot,omitempty"`
+}
+
+// SendQueueUpdatedPayload 推送队列变化：Item 为本次变化条目，Items 为当前仍活跃（queued / dispatching）条目。
+type SendQueueUpdatedPayload struct {
+	Item        *PendingSendView  `json:"item,omitempty"`
+	Items       []PendingSendView `json:"items"`
+	ActiveCount int               `json:"activeCount"`
+	Timestamp   int64             `json:"timestamp"`
+}
+
 // MenuBarSettings 控制 macOS 顶部菜单栏图标、数字徽标与后台常驻行为。
 type MenuBarSettings struct {
 	Enabled            bool   `json:"enabled"`

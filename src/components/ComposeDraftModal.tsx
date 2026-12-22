@@ -35,6 +35,7 @@ import {
 import {
   Account,
   DraftAttachmentRef,
+  EnqueueSendInput,
   formatBytes,
   formatFullDateTime,
   ForwardMailInput,
@@ -44,6 +45,7 @@ import {
   MessageDetail,
   OutgoingAttachment,
   parseEmailList,
+  PendingSendView,
   ReplyMailInput,
   SendMailInput,
 } from '../services/mailClient';
@@ -51,6 +53,11 @@ import { aiSubjectToApply } from '../services/composeAISubject';
 import { consumeEscapeKey } from '../services/escapeKey';
 import { DEFAULT_SEND_GUARD_SETTINGS, evaluateSendGuards } from '../services/sendGuard';
 import type { SendGuardSettings, SendGuardWarning } from '../services/sendGuard';
+import {
+  createSendIdempotencyKey,
+  normalizeUndoSendSeconds,
+  shouldRotateSendIdempotencyKey,
+} from '../services/sendQueue';
 import { sanitizeMailHtml } from '../utils/mailReaderTools';
 import {
   isRichHtmlSignature,
@@ -64,11 +71,40 @@ import {
 } from '../utils/markdownEmail';
 import { RecipientInput } from './RecipientInput';
 
+export type EditorViewMode = 'write' | 'split' | 'preview';
+
+export interface InlineImageEntry extends InlineAttachmentInput {
+  previewDataUrl: string;
+}
+
+/** 撤销延迟发送或重开失败草稿时，用于恢复附件与内联图预览的本地快照。 */
+export interface ComposeRestoreState {
+  attachments?: OutgoingAttachment[];
+  inlineImages?: InlineImageEntry[];
+  highImportance?: boolean;
+  includeRichSignature?: boolean;
+  editorMode?: EditorViewMode;
+}
+
 export interface ComposeContext {
   mode: 'compose' | 'reply' | 'reply-all' | 'forward';
   draft?: Partial<LocalDraft>;
   replyToMessageId?: string;
   quotedMessage?: MessageDetail;
+  restore?: ComposeRestoreState;
+}
+
+/** 入队成功后保存在前端内存中的恢复快照，用于撤销时完整回到撰写窗口。 */
+export interface ComposeRecovery {
+  mode: 'compose' | 'reply' | 'reply-all' | 'forward';
+  replyToMessageId?: string;
+  quotedMessage?: MessageDetail;
+  draft: LocalDraft;
+  attachments: OutgoingAttachment[];
+  inlineImages: InlineImageEntry[];
+  highImportance: boolean;
+  includeRichSignature: boolean;
+  editorMode: EditorViewMode;
 }
 
 interface ComposeDraftModalProps {
@@ -81,14 +117,9 @@ interface ComposeDraftModalProps {
   onSendMail: (input: SendMailInput) => Promise<void>;
   onReplyMail: (input: ReplyMailInput) => Promise<void>;
   onForwardMail: (input: ForwardMailInput) => Promise<void>;
+  onQueueSend?: (input: EnqueueSendInput, recovery: ComposeRecovery) => Promise<PendingSendView>;
   onOpenAccountSettings: () => void;
   onOpenAISettings?: () => void;
-}
-
-type EditorViewMode = 'write' | 'split' | 'preview';
-
-interface InlineImageEntry extends InlineAttachmentInput {
-  previewDataUrl: string;
 }
 
 function withSignature(baseBody: string, signature?: string): string {
@@ -120,6 +151,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   onSendMail,
   onReplyMail,
   onForwardMail,
+  onQueueSend,
   onOpenAccountSettings,
   onOpenAISettings,
 }) => {
@@ -158,6 +190,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     ...DEFAULT_SEND_GUARD_SETTINGS,
   });
   const [guardWarnings, setGuardWarnings] = useState<SendGuardWarning[]>([]);
+  const [undoSendSeconds, setUndoSendSeconds] = useState(8);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const guardReturnRef = useRef<HTMLButtonElement>(null);
@@ -166,6 +199,9 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
   const imageInputRef = useRef<HTMLInputElement>(null);
   // 发送异步锁：富文本签名转换是异步的，避免连点或确认期间重复触发真实发送
   const sendLockRef = useRef(false);
+  // 同一次发送意图复用幂等键，避免 IPC 重试或连点导致重复入队；内容实质变化时允许轮换新键
+  const idempotencyKeyRef = useRef('');
+  const idempotencyKeyFingerprintRef = useRef('');
   const lastSavedSnapshotRef = useRef<string>('');
   const draftIdRef = useRef<string>('');
   const remoteIdRef = useRef<string>('');
@@ -245,16 +281,17 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     setShowBcc(Boolean(initBcc));
     setSubject(initSubject);
     setBody(initBody);
-    setEditorMode('write');
-    setAttachments([]);
+    const restore = composeCtx?.restore;
+    setEditorMode(restore?.editorMode ?? 'write');
+    setAttachments(restore?.attachments ? [...restore.attachments] : []);
     setDraftAttachmentRefs([...(composeCtx?.draft?.attachments || [])]);
-    setInlineImages([]);
+    setInlineImages(restore?.inlineImages ? [...restore.inlineImages] : []);
     setAutoSaveState('idle');
     setLastSavedTime(
       composeCtx?.draft?.updatedAt ? formatClockTime(composeCtx.draft.updatedAt) : ''
     );
     setErrorMsg(null);
-    setHighImportance(false);
+    setHighImportance(restore?.highImportance ?? false);
     setAiBarOpen(false);
     setAiPrompt('');
     setAiInlineError(null);
@@ -262,8 +299,10 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
     setAiDrafting(false);
     setQuotedMessage(composeCtx?.quotedMessage ?? null);
     setQuoteExpanded(true);
-    setIncludeRichSignature(true);
+    setIncludeRichSignature(restore?.includeRichSignature ?? true);
     setGuardWarnings([]);
+    idempotencyKeyRef.current = '';
+    idempotencyKeyFingerprintRef.current = '';
     lastSavedSnapshotRef.current = makeSnapshot(
       initAccId,
       initTo,
@@ -307,6 +346,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
           warnMissingAttachment: settings.warnMissingAttachment,
           warnExternalRecipients: settings.warnExternalRecipients,
         });
+        setUndoSendSeconds(normalizeUndoSendSeconds(settings.undoSendSeconds));
       })
       .catch(() => {});
     return () => {
@@ -836,6 +876,7 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
       autoSaveTimerRef.current = null;
     }
     const activeDraftId = draftIdRef.current || draftId || undefined;
+    let attemptedQueueSend = false;
     try {
       // 渲染 Markdown 为兼容邮件客户端的内联样式 HTML，仅附带正文中实际引用到的内联截图
       const mainBodyHtml = body.trim() ? renderMarkdownToEmailHTML(body) : '';
@@ -866,51 +907,145 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
         }
       }
 
-      if (mode === 'forward' && targetMessageId) {
-        await onForwardMail({
-          accountId: selectedAccount.id,
-          messageId: targetMessageId,
-          to: toList,
-          cc: ccList,
-          bcc: bccList,
-          body: finalBodyText,
-          bodyHtml,
+      const forwardPayload: ForwardMailInput | null =
+        mode === 'forward' && targetMessageId
+          ? {
+              accountId: selectedAccount.id,
+              messageId: targetMessageId,
+              to: toList,
+              cc: ccList,
+              bcc: bccList,
+              body: finalBodyText,
+              bodyHtml,
+              attachmentPaths,
+              inlineAttachments: activeInlineAttachments,
+              draftId: activeDraftId,
+            }
+          : null;
+      const replyPayload: ReplyMailInput | null =
+        (mode === 'reply' || mode === 'reply-all') && targetMessageId
+          ? {
+              accountId: selectedAccount.id,
+              messageId: targetMessageId,
+              replyAll: mode === 'reply-all',
+              to: toList,
+              cc: ccList,
+              bcc: bccList,
+              subject: subject.trim(),
+              body: finalBodyText,
+              bodyHtml,
+              attachmentPaths,
+              inlineAttachments: activeInlineAttachments,
+              draftId: activeDraftId,
+            }
+          : null;
+      const sendPayload: SendMailInput | null =
+        forwardPayload || replyPayload
+          ? null
+          : {
+              accountId: selectedAccount.id,
+              to: toList,
+              cc: ccList,
+              bcc: bccList,
+              subject: subject.trim(),
+              body: finalBodyText,
+              bodyHtml,
+              importance: highImportance ? 'high' : 'normal',
+              attachmentPaths,
+              inlineAttachments: activeInlineAttachments,
+              draftId: activeDraftId,
+            };
+
+      // 发信前防呆确认完成后才进入延迟缓冲：先把最新草稿落库并携带可恢复快照入队，
+      // 倒计时期间零出网，撤销可完整回到撰写窗口。
+      if (undoSendSeconds > 0 && onQueueSend) {
+        attemptedQueueSend = true;
+        const currentFingerprint = JSON.stringify([
+          makeSnapshot(selectedAccount.id, to, cc, bcc, subject, body),
           attachmentPaths,
-          inlineAttachments: activeInlineAttachments,
-          draftId: activeDraftId,
-        });
-      } else if ((mode === 'reply' || mode === 'reply-all') && targetMessageId) {
-        await onReplyMail({
-          accountId: selectedAccount.id,
-          messageId: targetMessageId,
-          replyAll: mode === 'reply-all',
-          to: toList,
-          cc: ccList,
-          bcc: bccList,
-          subject: subject.trim(),
-          body: finalBodyText,
-          bodyHtml,
-          attachmentPaths,
-          inlineAttachments: activeInlineAttachments,
-          draftId: activeDraftId,
-        });
-      } else {
-        await onSendMail({
-          accountId: selectedAccount.id,
-          to: toList,
-          cc: ccList,
-          bcc: bccList,
-          subject: subject.trim(),
-          body: finalBodyText,
-          bodyHtml,
-          importance: highImportance ? 'high' : 'normal',
-          attachmentPaths,
-          inlineAttachments: activeInlineAttachments,
-          draftId: activeDraftId,
-        });
+          activeInlineAttachments.map((att) => [att.contentId, att.path, att.name]),
+          highImportance,
+          includeRichSignature,
+        ]);
+        if (
+          !idempotencyKeyRef.current ||
+          idempotencyKeyFingerprintRef.current !== currentFingerprint
+        ) {
+          idempotencyKeyRef.current = createSendIdempotencyKey();
+          idempotencyKeyFingerprintRef.current = currentFingerprint;
+        }
+        const idempotencyKey = idempotencyKeyRef.current;
+        const savedDraft = await onSaveDraft(
+          {
+            id: activeDraftId || '',
+            accountId: selectedAccount.id,
+            replyToMessageId: targetMessageId,
+            to: to.trim(),
+            cc: cc.trim(),
+            bcc: bcc.trim(),
+            subject: subject.trim(),
+            body,
+            remoteId: remoteIdRef.current,
+            syncedToServer: false,
+            updatedAt: Date.now(),
+          },
+          true
+        );
+        draftIdRef.current = savedDraft.id;
+        setDraftId(savedDraft.id);
+        lastSavedSnapshotRef.current = makeSnapshot(
+          selectedAccount.id,
+          to,
+          cc,
+          bcc,
+          subject,
+          body
+        );
+        const queueInput: EnqueueSendInput = {
+          kind: mode === 'compose' ? 'send' : mode,
+          idempotencyKey,
+          draftBody: body,
+          attachments: attachments.map((att) => ({ ...att })),
+          inlineAttachments: activeInlineAttachments.map((att) => ({ ...att })),
+        };
+        if (forwardPayload) {
+          queueInput.forwardMailInput = { ...forwardPayload, draftId: savedDraft.id };
+        } else if (replyPayload) {
+          queueInput.replyMailInput = { ...replyPayload, draftId: savedDraft.id };
+        } else if (sendPayload) {
+          queueInput.sendMailInput = { ...sendPayload, draftId: savedDraft.id };
+        }
+        const recovery: ComposeRecovery = {
+          mode,
+          replyToMessageId: targetMessageId,
+          quotedMessage: quotedMessage ?? undefined,
+          draft: { ...savedDraft, body },
+          attachments: attachments.map((att) => ({ ...att })),
+          inlineImages: inlineImages.map((img) => ({ ...img })),
+          highImportance,
+          includeRichSignature,
+          editorMode,
+        };
+        await onQueueSend(queueInput, recovery);
+        idempotencyKeyRef.current = '';
+        idempotencyKeyFingerprintRef.current = '';
+        onClose();
+        return;
+      }
+
+      if (forwardPayload) {
+        await onForwardMail(forwardPayload);
+      } else if (replyPayload) {
+        await onReplyMail(replyPayload);
+      } else if (sendPayload) {
+        await onSendMail(sendPayload);
       }
       onClose();
     } catch (err) {
+      if (attemptedQueueSend && shouldRotateSendIdempotencyKey(err instanceof Error ? err.message : '')) {
+        idempotencyKeyRef.current = '';
+        idempotencyKeyFingerprintRef.current = '';
+      }
       setErrorMsg(err instanceof Error ? err.message : '发送邮件失败');
     } finally {
       sendLockRef.current = false;
@@ -1735,6 +1870,11 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
             <button
               disabled={sending || saving || syncingDraft || isReadOnly || isPaused || !selectedAccount}
               onClick={() => void handleSend()}
+              title={
+                undoSendSeconds > 0
+                  ? `发送后 ${undoSendSeconds} 秒内可在底部提示条撤销并返回撰写窗口`
+                  : undefined
+              }
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-1.5 text-[12.5px] font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {sending ? (
@@ -1742,7 +1882,15 @@ export const ComposeDraftModal: React.FC<ComposeDraftModalProps> = ({
               ) : (
                 <Send className="h-3.5 w-3.5" />
               )}
-              <span>{sending ? '发送中…' : mode === 'forward' ? '发送转发' : '发送邮件'}</span>
+              <span>
+                {sending
+                  ? undoSendSeconds > 0 && onQueueSend
+                    ? '正在入队…'
+                    : '发送中…'
+                  : mode === 'forward'
+                    ? '发送转发'
+                    : '发送邮件'}
+              </span>
             </button>
           </div>
         </div>
