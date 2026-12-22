@@ -59,5 +59,8 @@ jobs:
       - name: 运行 Go 单元测试 (含竞态检测)
         run: go test -race -count=1 ./...
 
+      - name: 运行前端单元测试
+        run: pnpm run test:selection
+
       - name: 前端类型校验与生产构建
         run: pnpm build
