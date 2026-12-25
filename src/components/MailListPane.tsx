@@ -954,47 +954,51 @@ export const MailListPane: React.FC<MailListPaneProps> = ({
     ];
   })();
 
+  const showAITriage = !isSearchMode && onRunAITriage && activeView !== 'drafts' && messages.length > 0;
+
   return (
     <section className="flex h-full flex-col border-r border-black/[0.06] bg-white/50">
       {/* 顶部标题栏与可拖拽区域 */}
-      <div className="native-titlebar-height app-drag-region flex shrink-0 items-center justify-between border-b border-black/[0.05] px-4">
-        <div className="flex min-w-0 items-center gap-2">
-          <h1 className="truncate text-[14px] font-semibold text-zinc-900">
+      <div className="native-titlebar-height app-drag-region flex shrink-0 items-center justify-between gap-3 border-b border-black/[0.05] px-4">
+        <div className={`flex min-w-0 items-center gap-2 ${syncHint ? 'max-w-[50%] shrink-0' : ''}`}>
+          <h1 className="min-w-0 truncate text-[14px] font-semibold text-zinc-900">
             {isSearchMode ? '搜索结果' : title}
           </h1>
           {isSearchMode ? (
-            <span className="rounded-full bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-blue-700">
+            <span className="shrink-0 whitespace-nowrap rounded-full bg-blue-500/10 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-blue-700">
               {visibleMessages.length}
             </span>
           ) : (
-            <span className="rounded-full bg-black/[0.05] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-zinc-500">
+            <span className="shrink-0 whitespace-nowrap rounded-full bg-black/[0.05] px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-zinc-500">
               {activeView === 'drafts'
                 ? scopedDrafts.local.length + scopedDrafts.server.length
                 : messages.length}
             </span>
           )}
         </div>
-        <div className="app-no-drag flex items-center gap-1.5">
-          {syncHint && (
-            <span className="truncate text-[11px] text-blue-600">{syncHint}</span>
-          )}
-          {!isSearchMode && onRunAITriage && activeView !== 'drafts' && messages.length > 0 && (
-            <button
-              type="button"
-              disabled={aiTriaging}
-              onClick={onRunAITriage}
-              title="使用 AI 自动整理当前列表中的邮件"
-              className="inline-flex h-6 items-center gap-1 rounded-lg border border-black/[0.06] bg-white/80 px-2 text-[11px] font-medium text-zinc-600 transition hover:border-blue-500/30 hover:bg-blue-50/70 hover:text-blue-700 disabled:opacity-50"
-            >
-              {aiTriaging ? (
-                <Loader2 className="h-3 w-3 animate-spin text-blue-600" />
-              ) : (
-                <Sparkles className="h-3 w-3 text-indigo-500" />
-              )}
-              <span>智能分类</span>
-            </button>
-          )}
-        </div>
+        {(syncHint || showAITriage) && (
+          <div className={`app-no-drag flex items-center gap-1.5 ${syncHint ? 'min-w-0' : 'shrink-0'}`}>
+            {syncHint && (
+              <span className="truncate text-[11px] text-blue-600" title={syncHint}>{syncHint}</span>
+            )}
+            {showAITriage && (
+              <button
+                type="button"
+                disabled={aiTriaging}
+                onClick={onRunAITriage}
+                title="使用 AI 自动整理当前列表中的邮件"
+                className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-black/[0.06] bg-white/80 px-2 text-[11px] font-medium text-zinc-600 transition hover:border-blue-500/30 hover:bg-blue-50/70 hover:text-blue-700 disabled:opacity-50"
+              >
+                {aiTriaging ? (
+                  <Loader2 className="h-3 w-3 animate-spin text-blue-600" />
+                ) : (
+                  <Sparkles className="h-3 w-3 text-indigo-500" />
+                )}
+                <span>智能分类</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 快捷筛选芯片与可选会话聚合开关：固定高度 h-9，避免切换时布局抖动 */}
